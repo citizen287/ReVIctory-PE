@@ -38,7 +38,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
-const CHUNK: usize = 384;
+const CHUNK: usize = 1024;
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -50,6 +50,44 @@ pub(crate) fn on() -> bool {
             true
         }
     })
+}
+
+/// How a list that binds a pipeline of the title's decoration bake is
+/// translated (`VICTORY_THIN_BAKE`; 2 when unset): 0, by our threads like
+/// any other, as before; 1, at the title's calls from that bind on, until it
+/// binds another pipeline, once what was written of the list before is
+/// translated; 2, as 1, and once all that any list handed over before is
+/// translated as well.
+///
+/// Why: the pass ahead of a bake draw (`crate::draw` `State::early_textures`)
+/// uploads into the bake's list every texture slot due at that moment, and a
+/// slot that is not due any more was taken by a list recorded, and so
+/// submitted, before. That holds when each call is translated at the call.
+/// Translated later and several lists at a time, a list recorded after the
+/// bake's (and submitted after it) could take a slot first: the bake then
+/// sampled a texture whose upload had not run, blocks of coloured noise baked
+/// into clothes for the whole scene (the opening of a new game: run
+/// intro-s-fino against intro-s-grosso). A frame has a handful of bake draws.
+fn in_order() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_THIN_BAKE").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    })
+}
+
+/// Whether a draw with `pipeline` bound is translated at the call
+/// ([`in_order`]).
+fn bakes(pipeline: This) -> bool {
+    #[cfg(not(test))]
+    let bakes = |p| crate::draw::bake_pipeline(p);
+    #[cfg(test)]
+    let bakes = |p| {
+        let _ = crate::draw::bake_pipeline;
+        p == tests::BAKE
+    };
+    in_order() > 0 && !pipeline.is_null() && bakes(pipeline)
 }
 
 /// Whether it is asked for.
@@ -66,6 +104,10 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// Calls are translated here, at the call ([`in_order`]).
+    here: bool,
+    /// Where in `words` the call [`Self::put`] wrote last begins.
+    last: Option<usize>,
 }
 
 impl Drop for Front {
@@ -84,15 +126,64 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.last = None;
     }
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
-        self.recording = Some(Arc::new(Recording::new(kind)));
+        let recording = Arc::new(Recording::new(kind));
+        {
+            let mut live = held(&LIVE);
+            if live.len() >= 256 && live.len().is_power_of_two() {
+                live.retain(|r| r.strong_count() > 0);
+            }
+            live.push(Arc::downgrade(&recording));
+        }
+        self.recording = Some(recording);
         self.closed = false;
         self.submitted = false;
+        self.here = false;
+        self.bound(bakes(pipeline));
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    /// A pipeline is bound: whether one of the bake's ([`in_order`]). From
+    /// one on calls are translated at the call, once what is due before is
+    /// translated; from another one on they are written down again.
+    fn bound(&mut self, bakes: bool) {
+        if bakes == self.here || self.closed {
+            return;
+        }
+        if !bakes {
+            self.here = false;
+            return;
+        }
+        let Some(recording) = self.recording.clone() else { return };
+        self.hand_over();
+        let began = std::time::Instant::now();
+        if in_order() >= 2 {
+            let live: Vec<Arc<Recording>> = held(&LIVE).iter().filter_map(std::sync::Weak::upgrade).collect();
+            for other in live.iter().filter(|r| !Arc::ptr_eq(r, &recording)) {
+                other.caught_up();
+            }
+        }
+        recording.caught_up();
+        STATS[5].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        self.here = true;
+    }
+
+    /// Translates what was written just now, here ([`Self::here`]).
+    fn run_here(&mut self) {
+        let Some(recording) = &self.recording else { return };
+        let words = std::mem::take(&mut self.words);
+        self.last = None;
+        let draw = words.first().is_some_and(|&w| {
+            let op = w & 0xffff;
+            op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64
+        });
+        STATS[4].fetch_add(u64::from(draw), Relaxed);
+        recording.translate_one(words);
     }
 
     #[inline]
@@ -100,9 +191,16 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if coalesce() && repeats(&self.words, self.last, op, args) {
+            REPEATS.fetch_add(1, Relaxed);
+            return;
+        }
+        self.last = Some(self.words.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= CHUNK {
+        if self.here {
+            self.run_here();
+        } else if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
@@ -113,6 +211,7 @@ impl Front {
             return;
         }
         let at = self.words.len();
+        self.last = None;
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
@@ -125,7 +224,9 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= CHUNK {
+        if self.here {
+            self.run_here();
+        } else if self.words.len() >= CHUNK {
             self.hand_over();
         }
     }
@@ -137,20 +238,19 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            recording.queued_at.store(micros_now(), Relaxed);
-            if urgent_on() && recording.submitted_at.load(Relaxed) != 0 {
-                let _ready = held(&READY);
-                held(&URGENT).push_back(recording.clone());
-                URGENT_LEN.fetch_add(1, Relaxed);
-            } else {
-                held(&READY).push_back(recording.clone());
+            {
+                let mut ready = held(&READY);
+                ready.push_back(recording.clone());
+                crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
             }
             WORK.notify_one();
         }
@@ -170,223 +270,17 @@ impl Front {
 static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
-/// Recordings the title submitted that wait to be translated, in the order
-/// it submitted them: taken before any in [`READY`] (`VICTORY_THIN_URGENT`,
-/// on; `0`: in the order their words came, as before). The submitting thread
-/// stands at the first of them; a list still being recorded can wait. (Kept
-/// under [`READY`]'s lock.)
-static URGENT: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
-/// Lock-free count of recordings currently waiting in [`URGENT`], checked
-/// between chunks so unsubmitted recordings yield immediately to submitted ones.
-static URGENT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn urgent_on() -> bool {
-    crate::toggled!("VICTORY_THIN_URGENT")
-}
-
-/// Pops one recording from [`URGENT`] if any is waiting (non-blocking helper
-/// used by workers and by [`Recording::wait`] so `victory-submit` helps
-/// translate blocking urgent lists instead of sleeping idle).
-fn try_pop_urgent() -> Option<Arc<Recording>> {
-    if URGENT_LEN.load(Relaxed) == 0 {
-        return None;
-    }
-    let _ready = held(&READY);
-    let r = held(&URGENT).pop_front()?;
-    URGENT_LEN.fetch_sub(1, Relaxed);
-    Some(r)
-}
-
-/// The title submitted `recording`: if it waits among [`READY`], it is
-/// translated before them.
-fn hurry(recording: &Arc<Recording>) {
-    if !urgent_on() {
-        return;
-    }
-    let mut ready = held(&READY);
-    if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, recording))
-        && let Some(r) = ready.remove(at)
-    {
-        held(&URGENT).push_back(r);
-        URGENT_LEN.fetch_add(1, Relaxed);
-        HURRIED.fetch_add(1, Relaxed);
-    }
-}
-
-/// Recordings moved ahead since the last line ([`hurry`]).
-static HURRIED: AtomicU64 = AtomicU64::new(0);
-
-std::thread_local! {
-    /// This thread translates lists (one of [`start`]'s).
-    static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Its number from 1 among them ([`lane`]); 0 on every other thread.
-    static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// This thread's number among those that translate lists, from 1; 0 for any
-/// other thread.
-#[inline]
-pub(crate) fn lane() -> usize {
-    LANE.get()
-}
-
-/// What a translating thread spends its time on besides translating, for the
-/// line ([`timed`]): making a texture's host copy, making a buffer's (or a
-/// window's), taking staging for an upload, waiting for new memory to be
-/// mapped (inside the others), waiting for the buffer maps' locks; and the
-/// locks it waited for ([`locked`]): a shard of a heap's queue of textures
-/// picked by index, a slot's (`Made`), the map of placed textures, the
-/// runtime's changes of mapping (a texture copied back); and read-back
-/// buffers made by the driver (it waits for the card's paging there).
-#[derive(Clone, Copy)]
-pub(crate) enum Cost {
-    Texture,
-    Buffer,
-    Staging,
-    Mapped,
-    Lock,
-    TextureQueue,
-    Slot,
-    Placed,
-    Mapping,
-    ReadBack,
-    Windows,
-}
-
-/// Per [`Cost`]: since the last line, times and microseconds, and the
-/// longest.
-static COSTS: [[AtomicU64; 3]; 11] = [const { [const { AtomicU64::new(0) }; 3] }; 11];
-
-/// `m` locked, the wait timed as `cost` on a translating thread when it is
-/// taken by another ([`timed`]; nothing is timed when it is free).
-#[inline]
-pub(crate) fn locked<T>(m: &Mutex<T>, cost: Cost) -> std::sync::MutexGuard<'_, T> {
-    match m.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            let _wait = timed(cost);
-            held(m)
-        }
-    }
-}
-
-/// Times the scope it lives in, on a translating thread only.
-pub(crate) struct Timed(Option<(Cost, std::time::Instant)>);
-
-impl Drop for Timed {
-    fn drop(&mut self) {
-        if let Some((cost, since)) = self.0 {
-            let us = since.elapsed().as_micros() as u64;
-            let c = &COSTS[cost as usize];
-            c[0].fetch_add(1, Relaxed);
-            c[1].fetch_add(us, Relaxed);
-            c[2].fetch_max(us, Relaxed);
-            if matches!(cost, Cost::Lock | Cost::TextureQueue | Cost::Slot | Cost::Placed | Cost::Mapping | Cost::Windows) {
-                WAITED.set(WAITED.get() + us);
-            }
-        }
-    }
-}
-
-std::thread_local! {
-    /// Microseconds this translating thread waited for the locks [`Timed`]
-    /// times, since it began: what of a list's time went to them
-    /// ([`LONGEST`]).
-    static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// [`Timed`] for `cost`.
-#[inline]
-pub(crate) fn timed(cost: Cost) -> Timed {
-    Timed(TRANSLATOR.get().then(|| (cost, std::time::Instant::now())))
-}
-
-/// Whether this thread translates lists.
-#[inline]
-pub(crate) fn translating() -> bool {
-    TRANSLATOR.get()
-}
-
-/// Tests: this thread is taken for one that translates lists.
-#[cfg(test)]
-pub(crate) fn translate_here(on: bool) {
-    TRANSLATOR.set(on);
-}
-
-/// The costs' part of the line, per frame.
-fn costs_line(frames: f64) -> String {
-    const NAMES: [&str; 11] = [
-        "textures made",
-        "buffers made",
-        "staging",
-        "mapped waits (inside those)",
-        "title buffers map lock waits (shadow BUFFERS)",
-        "texture queue lock waits",
-        "slot lock waits",
-        "placed textures lock waits",
-        "mapping lock waits",
-        "read-back buffers made",
-        "windows map lock waits (shadow LOOSE)",
-    ];
-    let mut out = String::new();
-    for (name, c) in NAMES.iter().zip(&COSTS) {
-        let (n, us, most) = (c[0].swap(0, Relaxed), c[1].swap(0, Relaxed), c[2].swap(0, Relaxed));
-        if !out.is_empty() {
-            out.push_str(", ");
-        }
-        out.push_str(&format!(
-            "{name} {:.1} in {:.2} ms (longest {:.1} ms)",
-            n as f64 / frames,
-            us as f64 / 1000.0 / frames,
-            most as f64 / 1000.0
-        ));
-    }
-    out
-}
 static WORK: Condvar = Condvar::new();
-/// How long a translating thread waits for work before it lets go of what it
-/// holds and waits again.
-const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
+/// The recordings begun, for [`Front::bound`] (some are gone).
+static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
-/// recordings let go of in the middle.
+/// recordings let go of in the middle; draws of the bake translated at the
+/// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
-static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Since the last line: recordings the title submitted before they were
-/// translated, the microseconds they were late in all, the most of one: what
-/// the submitting thread can have stood waiting for us (the card's line
-/// counts it as the title not having submitted).
-static LATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-
-/// For the overlay: [`STATS`] and [`LATE`] as they stand (the line takes
-/// them every second); `None` when the line is not made.
-pub(crate) fn peek() -> Option<([u64; 4], [u64; 3])> {
-    (wanted() && on()).then(|| (STATS.each_ref().map(|s| s.load(Relaxed)), LATE.each_ref().map(|s| s.load(Relaxed))))
-}
-
-/// Resets the per-second [`STATS`] and [`LATE`] counters when the verbose
-/// stats log line is skipped (release builds) so the overlay shows the last
-/// second rather than a cumulative lifetime total and frozen startup spike.
-pub(crate) fn reset_line() {
-    if !wanted() || !on() {
-        return;
-    }
-    for s in &STATS {
-        s.swap(0, Relaxed);
-    }
-    for l in &LATE {
-        l.swap(0, Relaxed);
-    }
-}
-/// The clock of [`Recording::submitted_at`].
-static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
-
-fn micros_now() -> u64 {
-    (EPOCH.elapsed().as_micros() as u64).max(1)
-}
+static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -401,53 +295,7 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
-    /// When the title submitted it ([`micros_now`]; 0: not yet).
-    submitted_at: AtomicU64,
-    /// When it last went among the recordings waiting for a thread
-    /// ([`micros_now`]; 0: never), for [`QUEUED`].
-    queued_at: AtomicU64,
-    /// Microseconds its translation took so far, calls translated, and when
-    /// its first words began to be translated (0: not yet): [`LONGEST`].
-    busy: AtomicU64,
-    calls: AtomicU64,
-    began: AtomicU64,
-    /// Of that: draws, dispatches and indirect executions translated, and
-    /// microseconds its threads waited for locks meanwhile ([`WAITED`]).
-    work: AtomicU64,
-    waited: AtomicU64,
-    /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
-    /// if the same recording is ever submitted twice without reset).
-    prep_claimed: AtomicBool,
 }
-
-/// Since the last line, of the recordings translated to their end: the one
-/// that took longest to translate (microseconds on its threads, its calls,
-/// microseconds from its first words translated to its end), and how many
-/// took over [`LONG_LIST_US`]. A recording is translated by one thread at a
-/// time, in order: such a list is what the submitting thread waits for
-/// while the other threads have nothing to do.
-static LONGEST: Mutex<Longest> = Mutex::new(Longest { busy: 0, calls: 0, span: 0, work: 0, waited: 0, kind: 0 });
-
-/// What [`LONGEST`] keeps of a recording: microseconds translating, calls,
-/// microseconds from its first words to its end, draws and dispatches,
-/// microseconds waited for locks, and the kind of list (0 direct, 2 compute,
-/// 3 copy).
-#[derive(Clone, Copy, Default)]
-struct Longest {
-    busy: u64,
-    calls: u64,
-    span: u64,
-    work: u64,
-    waited: u64,
-    kind: u32,
-}
-static LONG_LISTS: AtomicU64 = AtomicU64::new(0);
-const LONG_LIST_US: u64 = 8_000;
-/// Since the last line: submitted recordings that waited for a thread
-/// (among [`READY`] or [`URGENT`] after their submission), the microseconds
-/// they waited in all, the most of one. Waits here are what more threads
-/// would take away; the rest of the lateness is translation itself.
-static QUEUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[derive(Default)]
 struct Inner {
@@ -456,15 +304,18 @@ struct Inner {
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
-    /// The title needs the open back list for a synchronous host API call.
-    waiting_for_back: bool,
     /// The list of ours (0: none yet).
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
-    /// Callbacks invoked once `closed` becomes true (used by R2 / M4 to detect
-    /// the exact instant all recordings of a submission finish translating).
-    on_done: Vec<Box<dyn FnOnce() + Send>>,
+    /// Streams handed over, and of them translated (in order).
+    handed: u64,
+    translated: u64,
+    /// Threads waiting in [`Recording::caught_up`].
+    waiters: u32,
+    /// Microseconds of translation so far.
+    #[cfg(feature = "diagnostics")]
+    us: u64,
 }
 
 impl Recording {
@@ -475,70 +326,6 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
-            submitted_at: AtomicU64::new(0),
-            queued_at: AtomicU64::new(0),
-            busy: AtomicU64::new(0),
-            calls: AtomicU64::new(0),
-            began: AtomicU64::new(0),
-            work: AtomicU64::new(0),
-            waited: AtomicU64::new(0),
-            prep_claimed: AtomicBool::new(false),
-        }
-    }
-
-    /// Claims exclusive R2 background-planning ownership of this recording's
-    /// backing list (returns `false` if already claimed by an earlier submit).
-    pub(crate) fn claim_prep(&self) -> bool {
-        !self.prep_claimed.swap(true, AcqRel)
-    }
-
-    /// Registers `f` to run once this recording finishes translating (or runs
-    /// `f` immediately on the calling thread if it is already translated).
-    pub(crate) fn on_done(&self, f: impl FnOnce() + Send + 'static) {
-        if self.done.load(Acquire) {
-            f();
-            return;
-        }
-        let mut inner = held(&self.inner);
-        if self.done.load(Acquire) {
-            drop(inner);
-            f();
-            return;
-        }
-        inner.on_done.push(Box::new(f));
-    }
-
-    /// A thread took it to translate: how long it stood waiting for one
-    /// after it was submitted ([`QUEUED`]).
-    fn picked(&self) {
-        let submitted = self.submitted_at.load(Relaxed);
-        if submitted == 0 {
-            return;
-        }
-        let since = submitted.max(self.queued_at.load(Relaxed));
-        let waited = micros_now().saturating_sub(since);
-        QUEUED[0].fetch_add(1, Relaxed);
-        QUEUED[1].fetch_add(waited, Relaxed);
-        QUEUED[2].fetch_max(waited, Relaxed);
-    }
-
-    /// Translated to its end: noted for [`LONGEST`].
-    fn finished(&self) {
-        let busy = self.busy.load(Relaxed);
-        if busy > LONG_LIST_US {
-            LONG_LISTS.fetch_add(1, Relaxed);
-        }
-        let span = micros_now().saturating_sub(self.began.load(Relaxed));
-        let mut longest = held(&LONGEST);
-        if busy > longest.busy {
-            *longest = Longest {
-                busy,
-                calls: self.calls.load(Relaxed),
-                span,
-                work: self.work.load(Relaxed),
-                waited: self.waited.load(Relaxed),
-                kind: self.kind,
-            };
         }
     }
 
@@ -546,25 +333,11 @@ impl Recording {
         self.done.load(Acquire)
     }
 
-    /// Waits until it is translated. While waiting on a non-translator thread
-    /// (such as `victory-submit`), helps translate any unstarted `URGENT`
-    /// recordings instead of sleeping idle.
+    /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        let mut inner = held(&self.inner);
         while !self.done() {
-            if !TRANSLATOR.get()
-                && let Some(urgent) = try_pop_urgent()
-            {
-                urgent.picked();
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| urgent.run())).is_err() {
-                    crate::host::fail(format_args!("a thread helping translate urgent lists panicked"));
-                }
-                crate::host::flush_retired_local();
-                continue;
-            }
-            let inner = held(&self.inner);
-            if !self.done() {
-                drop(self.moved.wait(inner).unwrap_or_else(|e| e.into_inner()));
-            }
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -573,26 +346,13 @@ impl Recording {
         held(&self.inner).back as This
     }
 
-    /// Translates what there is. Unsubmitted recordings yield between chunks
-    /// when submitted `URGENT` recordings are waiting for a worker.
-    fn run(self: &Arc<Self>) {
+    /// Translates what there is.
+    fn run(&self) {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
-                if self.submitted_at.load(Relaxed) == 0
-                    && URGENT_LEN.load(Relaxed) > 0
-                    && !inner.chunks.is_empty()
-                {
-                    drop(inner);
-                    held(&READY).push_back(self.clone());
-                    WORK.notify_one();
-                    return;
-                }
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
-                    if inner.waiting_for_back {
-                        self.moved.notify_all();
-                    }
                     return;
                 };
                 if inner.back == 0 {
@@ -600,43 +360,85 @@ impl Recording {
                 }
                 (chunk, inner.back as This)
             };
-            let began = std::time::Instant::now();
-            if self.began.load(Relaxed) == 0 {
-                self.began.store(micros_now(), Relaxed);
-            }
-            let waited = WAITED.get();
-            let (calls, closed, work) = translate(back, &chunk, || self.abandoned.load(Acquire));
-            self.work.fetch_add(work, Relaxed);
-            self.waited.fetch_add(WAITED.get().saturating_sub(waited), Relaxed);
-            let us = began.elapsed().as_micros() as u64;
-            STATS[0].fetch_add(calls, Relaxed);
-            STATS[1].fetch_add(us, Relaxed);
-            self.busy.fetch_add(us, Relaxed);
-            self.calls.fetch_add(calls, Relaxed);
+            let closed = self.translate_on(back, &chunk);
+            self.translated(chunk, closed, true);
+        }
+    }
+
+    /// Waits until all that was handed over of it by now is translated.
+    fn caught_up(&self) {
+        let mut inner = held(&self.inner);
+        let target = inner.handed;
+        inner.waiters += 1;
+        while inner.translated < target {
+            inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
+        }
+        inner.waiters -= 1;
+    }
+
+    /// Translates `words` here: nothing of it is handed over nor being
+    /// translated elsewhere ([`Front::here`]).
+    fn translate_one(&self, words: Vec<u64>) {
+        let back = {
             let mut inner = held(&self.inner);
-            inner.kept.push(chunk);
-            if closed {
-                inner.closed = true;
-                let kept = std::mem::take(&mut inner.kept);
-                let callbacks = std::mem::take(&mut inner.on_done);
-                self.done.store(true, Release);
-                self.moved.notify_all();
-                drop(inner);
-                for cb in callbacks {
-                    cb();
-                }
-                give_back(kept);
-                STATS[2].fetch_add(1, Relaxed);
-                self.finished();
-                let at = self.submitted_at.load(Relaxed);
-                if at != 0 {
-                    let late = micros_now().saturating_sub(at);
-                    LATE[0].fetch_add(1, Relaxed);
-                    LATE[1].fetch_add(late, Relaxed);
-                    LATE[2].fetch_max(late, Relaxed);
-                }
-                crate::queue::line_moved();
+            if inner.back == 0 {
+                inner.back = back_list(self.kind) as usize;
             }
+            inner.back as This
+        };
+        let closed = self.translate_on(back, &words);
+        self.translated(words, closed, false);
+    }
+
+    /// [`translate`] of a stream, counted; whether it closed the list.
+    fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        let began = std::time::Instant::now();
+        let span = crate::timeline::span("translate list chunk");
+        #[cfg(not(test))]
+        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        #[cfg(test)]
+        let (calls, closed) = tests::translate(back, stream);
+        span.end();
+        let us = began.elapsed().as_micros() as u64;
+        STATS[0].fetch_add(calls, Relaxed);
+        STATS[1].fetch_add(us, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        if repeat::on() {
+            held(&self.inner).us += us;
+        }
+        closed
+    }
+
+    /// A stream is translated (`handed`: one that was handed over).
+    fn translated(&self, chunk: Vec<u64>, closed: bool, handed: bool) {
+        let mut inner = held(&self.inner);
+        inner.kept.push(chunk);
+        if handed {
+            inner.translated += 1;
+            if inner.waiters > 0 {
+                self.moved.notify_all();
+            }
+        }
+        if closed {
+            inner.closed = true;
+            let kept = std::mem::take(&mut inner.kept);
+            crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
+            #[cfg(feature = "diagnostics")]
+            let us = std::mem::take(&mut inner.us);
+            self.done.store(true, Release);
+            self.moved.notify_all();
+            drop(inner);
+            #[cfg(feature = "diagnostics")]
+            if repeat::on() {
+                repeat::closed(&kept, us);
+            }
+            give_back(kept);
+            STATS[2].fetch_add(1, Relaxed);
+            // (Not in the tests, which have no line.)
+            #[cfg(test)]
+            let _ = crate::queue::line_moved;
+            #[cfg(not(test))]
+            crate::queue::line_moved();
         }
     }
 }
@@ -651,20 +453,7 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
-            let keep = {
-                let mut backs = held(&BACKS);
-                if backs.len() < BACKS_MOST {
-                    backs.push(inner.back);
-                    true
-                } else {
-                    false
-                }
-            };
-            if !keep {
-                // SAFETY: `back_list` created this with `Box::into_raw(boxed_lazy(..))`.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
-            }
+            held(&BACKS).push(inner.back);
         }
     }
 }
@@ -679,56 +468,45 @@ fn give_back(streams: Vec<Vec<u64>>) {
     }
 }
 
-/// A list of ours, closed (no host command allocator until its first `reset`).
+/// A list of ours, closed (in the tests: none).
+#[cfg(test)]
+fn back_list(_kind: u32) -> This {
+    std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
+}
+
+/// A list of ours, closed.
+#[cfg(not(test))]
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    Box::into_raw(super::boxed_lazy(kind)).cast_const().cast()
+    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
+    super::close(list);
+    list
 }
 
 fn start() {
     let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
-            crate::cores::translates();
+            crate::cores::keep_list_worker("victory-list");
             crate::queue::no_drain_here();
-            TRANSLATOR.set(true);
-            LANE.set(i + 1);
             loop {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        // Submitted ones first ([`URGENT`], under the same lock).
-                        if let Some(r) = held(&URGENT).pop_front() {
-                            URGENT_LEN.fetch_sub(1, Relaxed);
-                            break r;
-                        }
                         match ready.pop_front() {
                             Some(r) => break r,
-                            None => {
-                                let (r, waited) = WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
-                                ready = r;
-                                // Nothing to do for a while: the copies this
-                                // thread holds (`crate::shadow::let_go_held`)
-                                // must not keep windows from going.
-                                if waited.timed_out() {
-                                    drop(ready);
-                                    crate::shadow::let_go_held();
-                                    crate::host::flush_retired_local();
-                                    ready = held(&READY);
-                                }
-                            }
+                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
                         }
                     }
                 };
-                recording.picked();
+                crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
-                crate::host::flush_retired_local();
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("victory-list-{i}")).spawn(worker) {
@@ -747,20 +525,9 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .filter_map(|&l| {
             // SAFETY: the title passes its lists, which nobody records into now.
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
-            if let Some(r) = &front.recording
-                && !r.done()
-            {
-                r.submitted_at.store(micros_now(), Relaxed);
-            }
             front.close();
             front.submitted = true;
-            let recording = front.recording.clone();
-            if let Some(r) = &recording
-                && !r.done()
-            {
-                hurry(r);
-            }
-            recording
+            front.recording.clone()
         })
         .collect()
 }
@@ -771,58 +538,23 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
-    let late = [LATE[0].swap(0, Relaxed), LATE[1].swap(0, Relaxed), LATE[2].swap(0, Relaxed)];
-    let queued = [QUEUED[0].swap(0, Relaxed), QUEUED[1].swap(0, Relaxed), QUEUED[2].swap(0, Relaxed)];
-    let longest = std::mem::take(&mut *held(&LONGEST));
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; \
-         submitted before translated: {:.1} lists, {:.1} ms late in all, the latest {:.1} ms, moved ahead (VICTORY_THIN_URGENT) {:.1}; \
-         of them waiting for a thread {:.1} ms in all, the longest {:.1} ms; the longest list since the last line {:.1} ms translating ({} calls, {} of them draws and dispatches, {:.1} ms waiting for locks, a {} list; {:.1} ms from its first words translated to its end), \
-         {:.2} lists over {} ms a frame; per-draw work found done (VICTORY_DRAW_MEMO): {}; \
-         on these threads (all of them, per frame): {}; {}; read backs given a buffer let go of before {} of {} since the start (VICTORY_READ_BACK_POOL), \
-         copies of textures back asked for during a change of mapping, not waited for, {} (VICTORY_TEXBACK_NOWAIT); \
-         since the start: textures' mapped bytes answered from what the thread kept {} of {} (VICTORY_MAPPED_CACHE), \
-         lists' maps of table entries taken from those of lists gone {}, kept {} (VICTORY_MEMO_ROOMS); \
-         big blocks taken from those kept {}, made {}, kept {}, given back {} (VICTORY_BIG_KEEP)",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={}); repeated state calls left out {:.0}",
         s[0],
         s[1] / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3],
-        late[0] as f64 / frames,
-        late[1] as f64 / 1000.0 / frames,
-        late[2] as f64 / 1000.0,
-        HURRIED.swap(0, Relaxed) as f64 / frames,
-        queued[1] as f64 / 1000.0 / frames,
-        queued[2] as f64 / 1000.0,
-        longest.busy as f64 / 1000.0,
-        longest.calls,
-        longest.work,
-        longest.waited as f64 / 1000.0,
-        match longest.kind {
-            0 => "direct",
-            2 => "compute",
-            3 => "copy",
-            _ => "other",
-        },
-        longest.span as f64 / 1000.0,
-        LONG_LISTS.swap(0, Relaxed) as f64 / frames,
-        LONG_LIST_US / 1000,
-        crate::draw::memo_line(frames),
-        costs_line(frames),
-        crate::shadow::held_line(frames),
-        crate::host::READ_BACK_COUNTS[0].load(Relaxed),
-        crate::host::READ_BACK_COUNTS[0].load(Relaxed) + crate::host::READ_BACK_COUNTS[1].load(Relaxed),
-        crate::texback::AMID_CHANGE.load(Relaxed),
-        crate::texture::MAPPED_CACHE[0].load(Relaxed),
-        crate::texture::MAPPED_CACHE[0].load(Relaxed) + crate::texture::MAPPED_CACHE[1].load(Relaxed),
-        crate::draw::ROOM_COUNTS[0].load(Relaxed),
-        crate::draw::ROOM_COUNTS[1].load(Relaxed),
-        crate::bigalloc::KEPT_COUNTS[0].load(Relaxed),
-        crate::bigalloc::KEPT_COUNTS[1].load(Relaxed),
-        crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
-        crate::bigalloc::KEPT_COUNTS[3].load(Relaxed)
+        s[4],
+        s[4] * frames,
+        s[5] / 1000.0,
+        in_order(),
+        REPEATS.swap(0, Relaxed) as f64 / frames
     );
+    #[cfg(feature = "diagnostics")]
+    if repeat::on() {
+        repeat::line(frames);
+    }
 }
 
 #[inline]
@@ -830,31 +562,6 @@ fn front<'a>(this: This) -> &'a mut Front {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time.
     unsafe { &mut (*this.cast_mut().cast::<List>()).thin }
-}
-
-/// Lets a host API record at the current position of the title's open list.
-/// The caller is the sole writer of this list until its API call returns.
-/// Only preceding chunks of this recording have to finish translation.
-pub(crate) fn for_external(this: This) -> Option<This> {
-    if this.is_null() {
-        return None;
-    }
-    if super::host_list(this).is_some() {
-        return Some(this);
-    }
-    let front = front(this);
-    if front.closed {
-        return None;
-    }
-    front.hand_over();
-    let recording = front.recording.as_ref()?;
-    let mut inner = held(&recording.inner);
-    if inner.scheduled {
-        inner.waiting_for_back = true;
-        inner = recording.moved.wait_while(inner, |i| i.scheduled).unwrap_or_else(|e| e.into_inner());
-        inner.waiting_for_back = false;
-    }
-    (inner.back != 0).then_some(inner.back as This)
 }
 
 /// An argument as a word.
@@ -882,6 +589,31 @@ impl Word for f32 {
     }
 }
 
+/// Whether a state call written again right after itself is left out of the
+/// stream (`VICTORY_THIN_COALESCE=1`, off by default).
+fn coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
+}
+
+/// Calls left out as repeats since the last line of the log.
+static REPEATS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the call `op` with `args` is the one that begins at `last` in
+/// `words` once more, with nothing written since, and run twice in a row it
+/// does what it does run once: true of the plain ops up to `SET_PIPELINE`
+/// (root arguments, the pipeline, topology, stencil reference, depth
+/// bounds). Draws, dispatches, copies, writes and waits behind them do their
+/// work each time and are never left out.
+fn repeats(words: &[u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
+    op <= Plain::SET_PIPELINE as u64
+        && last.is_some_and(|at| {
+            words.len() == at + 1 + args.len()
+                && words[at] == op | (args.len() as u64) << 16
+                && words[at + 1..] == *args
+        })
+}
+
 /// The methods whose arguments are all plain values: the one the title calls,
 /// and the call made of it later.
 macro_rules! plain {
@@ -889,7 +621,7 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
-        $(extern "system" fn $name(this: This $(, $a: $t)*) {
+        $(pub(super) extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; done on `list`.
@@ -919,7 +651,7 @@ plain! {
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
-    SET_PIPELINE set_pipeline = super::set_pipeline, (pipeline: This);
+    SET_PIPELINE put_pipeline = super::set_pipeline, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -935,9 +667,10 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u32, mask: u32, flags: u32);
+    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+    SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
 }
 
 const fn after(n: u64) -> u64 {
@@ -960,6 +693,22 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+/// Work of ours (`super::external`), boxed.
+const EXTERNAL: u64 = after(17);
+
+/// Writes down work of ours at this place of a title list's stream
+/// ([`super::external`]); gives it back if the list is not written down.
+pub(super) fn put_external(this: This, work: super::External) -> Result<(), super::External> {
+    if !wanted() || !on() {
+        return Err(work);
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return Err(work);
+    }
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
+    Ok(())
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -995,6 +744,12 @@ fn record(handle: u64) -> [u64; RECORD] {
 }
 const RECORD: usize = size_of::<RtvRecord>().div_ceil(8);
 
+extern "system" fn set_pipeline(this: This, pipeline: This) {
+    // Before it is written down: the bind is the first call translated at
+    // the call, or the first written down again ([`in_order`]).
+    front(this).bound(bakes(pipeline));
+    put_pipeline(this, pipeline);
+}
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
     S_OK
@@ -1011,10 +766,9 @@ extern "system" fn list_reset(this: This, allocator: This, pipeline: This) -> HR
 extern "system" fn list_reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
     list_reset(this, allocator, pipeline)
 }
-/// As [`super::allocate_upload`]: 32-bit size and alignment.
-extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
-    let align = (alignment as usize).max(16);
-    let Some(len) = (size as usize).checked_add(align) else {
+extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
+    let align = usize::try_from(alignment).unwrap_or(0).max(16);
+    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -1039,16 +793,27 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-/// `(count, carried)`, and with `VICTORY_PRECISE_BARRIERS=1` the groups and
-/// their barriers ([`super::groups::blobs`]); without them the translator
-/// drains.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    // SAFETY: the title passes `count` groups, or null.
-    let blobs = if super::groups::on() { unsafe { super::groups::blobs(count, groups.cast()) } } else { None };
-    match blobs {
-        Some(blobs) => front(this).put_with(BARRIER_GROUPS, &[u64::from(count), 1], &blobs),
-        None => front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]),
+    if count > 0 && crate::host::place::narrow_groups() {
+        match super::pack_barrier_groups(count, groups) {
+            super::PackedGroups::Skip => {
+                crate::host::place::NARROW_STATS[1].fetch_add(1, Relaxed);
+                // Keep a zero-item marker so replay still invokes `state.synced()`.
+                front(this).put(BARRIER_GROUPS, &[1u64 << 63]);
+                return;
+            }
+            super::PackedGroups::Narrow(items) => {
+                front(this).put_with(
+                    BARRIER_GROUPS,
+                    &[u64::from(items.len() as u32) | (1u64 << 63)],
+                    &[bytes_of(items.as_ptr(), items.len())],
+                );
+                return;
+            }
+            super::PackedGroups::Global => {}
+        }
     }
+    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1178,13 +943,11 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-/// Makes the calls of a stream on `list`: how many, whether the last one
-/// closed it, and how many of them drew or dispatched. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64) {
-    let (mut i, mut calls, mut closed, mut work) = (0, 0, false, 0);
+/// Makes the calls of a stream on `list`: how many, and whether the last one
+/// closed it. Once `left` says so only what must not be lost is done.
+fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
-    #[cfg(windows)]
-    let mut state_hold = super::StateHold::acquire(list);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -1201,29 +964,29 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             held(uploads).push(block);
             continue;
         }
+        if op == EXTERNAL {
+            // SAFETY: made by `put_external`, named once.
+            let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
+            // (A recording let go of drops it unrun.)
+            if !skip {
+                super::run_external(list, work);
+            }
+            continue;
+        }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        work += u64::from(WORK_OPS.contains(&op));
         if run_plain(op, list, w) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             RESET => {
-                #[cfg(windows)]
-                drop(state_hold.take());
                 // (Only whether there is an allocator is looked at.)
                 let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
                 super::reset(list, allocator, w[0] as This);
-                #[cfg(windows)]
-                {
-                    state_hold = super::StateHold::acquire(list);
-                }
             }
             CLOSE => {
-                #[cfg(windows)]
-                drop(state_hold.take());
                 super::close(list);
                 closed = true;
             }
@@ -1231,10 +994,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
                 super::barrier(list, n as u32, at_or(w, 1));
             }
             BARRIER_GROUPS => {
-                let carried = w.get(1) == Some(&1);
-                let groups = if carried { super::groups::rebuild(n as u32, &w[2..]) } else { None };
-                let at = groups.as_ref().map_or(std::ptr::null(), |g| g.as_ptr().cast());
-                super::barrier_groups(list, n as u32, at);
+                if w[0] & (1u64 << 63) != 0 {
+                    super::replay_narrow_barrier_groups(list, (w[0] & 0xFFFF_FFFF) as usize, at_or(w, 1));
+                } else {
+                    super::barrier_groups(list, n as u32, std::ptr::null());
+                }
             }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
@@ -1298,19 +1062,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             _ => {}
         }
     }
-    (calls, closed, work)
+    (calls, closed)
 }
-
-/// The calls that draw or dispatch ([`translate`]'s count of them).
-const WORK_OPS: [u64; 7] = [
-    Plain::DRAW as u64,
-    Plain::DRAW_INDEXED as u64,
-    Plain::DISPATCH as u64,
-    Plain::DISPATCH_X as u64,
-    Plain::DISPATCH_MESH as u64,
-    Plain::DISPATCH_MESH_X as u64,
-    Plain::EXECUTE_INDIRECT as u64,
-];
 
 /// The table of a list whose calls are written down: that of the others with
 /// the methods that record replaced (slots as in [`super::METHODS`]).
@@ -1323,13 +1076,14 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = sample_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1365,6 +1119,9 @@ const MINE: [(usize, *const ()); 50] = [
     (50, targets as *const ()),
     (51, clear_dsv as *const ()),
     (52, clear_rtv as *const ()),
+    // These go through `external`, which writes them down in their order.
+    (53, super::clear_uav_uint as *const ()),
+    (54, super::clear_uav_float as *const ()),
     (59, execute_indirect as *const ()),
     (60, copy_memory as *const ()),
     (68, depth_bounds as *const ()),
@@ -1382,9 +1139,308 @@ const MINE: [(usize, *const ()); 50] = [
     (137, list_reset_x as *const ()),
 ];
 
+/// `VICTORY_THIN_REPEAT=1`: counts what of each translated list came one to
+/// three frames before word for word (an upload's block left out): whole
+/// lists, lists of the same calls with other words, single calls, and draws
+/// with the calls since the draw before. What translating a list once and
+/// running it again could save. Off by default; it only counts.
+#[cfg(feature = "diagnostics")]
+mod repeat {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_REPEAT").is_some_and(|v| v == "1"))
+    }
+
+    /// Lists, again, their us; same calls again; calls, again; indirect, again;
+    /// draws, again; draws with their state again, the calls of those.
+    static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+    /// Hash to the frame it was last seen in.
+    #[derive(Default)]
+    struct Seen {
+        frame: u64,
+        lists: HashMap<u64, u64>,
+        shapes: HashMap<u64, u64>,
+        calls: HashMap<u64, u64>,
+        groups: HashMap<u64, u64>,
+    }
+    static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
+
+    fn mix(h: u64, w: u64) -> u64 {
+        (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95)
+    }
+
+    /// Seen in one of the three frames before `now`.
+    fn again(m: &mut HashMap<u64, u64>, h: u64, now: u64) -> bool {
+        m.insert(h, now).is_some_and(|f| f < now && f + 3 >= now)
+    }
+
+    fn is_draw(op: u64) -> bool {
+        [Plain::DRAW, Plain::DRAW_INDEXED, Plain::DISPATCH, Plain::DISPATCH_X, Plain::DISPATCH_MESH]
+            .into_iter()
+            .chain([Plain::DISPATCH_MESH_X, Plain::EXECUTE_INDIRECT])
+            .any(|p| p as u64 == op)
+    }
+
+    /// A list closed after `us` microseconds of translation; `kept` its words.
+    pub(super) fn closed(kept: &[Vec<u64>], us: u64) {
+        let (mut list, mut shape, mut group, mut in_group) = (0u64, 0u64, 0u64, 0u64);
+        let mut calls: Vec<(u64, u64)> = Vec::new();
+        let mut groups: Vec<(u64, u64)> = Vec::new();
+        for stream in kept {
+            let mut i = 0;
+            while i < stream.len() {
+                let head = stream[i];
+                let (op, len) = (head & 0xffff, (head >> 16) as usize);
+                let w = &stream[i + 1..i + 1 + len];
+                i += 1 + len;
+                if op == UPLOAD {
+                    continue;
+                }
+                let call = w.iter().fold(mix(0, head), |h, &x| mix(h, x));
+                list = mix(list, call);
+                shape = mix(shape, op);
+                group = mix(group, call);
+                in_group += 1;
+                calls.push((call, op));
+                if is_draw(op) {
+                    groups.push((group, in_group));
+                    (group, in_group) = (0, 0);
+                }
+            }
+        }
+        let now = crate::queue::presented();
+        let mut seen = held(&SEEN);
+        let s = &mut *seen;
+        if s.frame != now {
+            s.frame = now;
+            for m in [&mut s.lists, &mut s.shapes, &mut s.calls, &mut s.groups] {
+                m.retain(|_, f| *f + 3 >= now);
+            }
+        }
+        let mut c = [0u64; 12];
+        c[0] = 1;
+        if again(&mut s.lists, list, now) {
+            c[1] = 1;
+            c[2] = us;
+        }
+        c[3] = again(&mut s.shapes, shape, now) as u64;
+        for &(h, op) in &calls {
+            let a = again(&mut s.calls, h, now) as u64;
+            c[4] += 1;
+            c[5] += a;
+            if op == Plain::EXECUTE_INDIRECT as u64 {
+                c[6] += 1;
+                c[7] += a;
+            }
+            if is_draw(op) {
+                c[8] += 1;
+                c[9] += a;
+            }
+        }
+        for &(h, n) in &groups {
+            if again(&mut s.groups, h, now) {
+                c[10] += 1;
+                c[11] += n;
+            }
+        }
+        drop(seen);
+        for (k, v) in c.into_iter().enumerate() {
+            COUNTS[k].fetch_add(v, Relaxed);
+        }
+    }
+
+    pub(super) fn line(frames: f64) {
+        let c: Vec<f64> = COUNTS.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "translated lists word for word as one to three frames before, per frame (VICTORY_THIN_REPEAT): lists {:.1} of {:.1} ({:.1} ms of translation), same calls {:.1}; calls {:.0} of {:.0}, indirect {:.0} of {:.0}, draws {:.0} of {:.0}; draws with the calls in front {:.0} ({:.0} calls)",
+            c[1],
+            c[0],
+            c[2] / 1000.0,
+            c[3],
+            c[5],
+            c[4],
+            c[7],
+            c[6],
+            c[9],
+            c[8],
+            c[10],
+            c[11]
+        );
+    }
+}
+
+#[cfg(test)]
+mod repeat_tests {
+    use super::{CLOSE, Plain, repeats};
+
+    /// A stream holding one call, and where it begins (behind another word).
+    fn written(op: u64, args: &[u64]) -> (Vec<u64>, Option<usize>) {
+        let mut words = vec![7, op | (args.len() as u64) << 16];
+        words.extend_from_slice(args);
+        (words, Some(1))
+    }
+
+    fn after(first: (u64, &[u64]), op: u64, args: &[u64]) -> bool {
+        let (words, last) = written(first.0, first.1);
+        repeats(&words, last, op, args)
+    }
+
+    #[test]
+    fn a_state_call_written_again_is_a_repeat() {
+        let pipeline = Plain::SET_PIPELINE as u64;
+        let table = Plain::GRAPHICS_TABLE as u64;
+        assert!(after((pipeline, &[0x1000]), pipeline, &[0x1000]));
+        assert!(after((table, &[2, 0x5000]), table, &[2, 0x5000]));
+    }
+
+    #[test]
+    fn another_call_or_other_words_are_not() {
+        let table = Plain::GRAPHICS_TABLE as u64;
+        assert!(!after((table, &[2, 0x5000]), table, &[2, 0x5008]));
+        assert!(!after(
+            (table, &[2, 0x5000]),
+            Plain::COMPUTE_TABLE as u64,
+            &[2, 0x5000]
+        ));
+        // The words that end a call are not taken for a call: a draw whose
+        // base vertex is 4 and first instance 0 (TOPOLOGY's number), then
+        // topology 4.
+        let draw = Plain::DRAW_INDEXED as u64;
+        assert!(!after(
+            (draw, &[36, 1, 0, 4, 0]),
+            Plain::TOPOLOGY as u64,
+            &[4]
+        ));
+        // A constant at the offset that is CLOSE's number, then the close.
+        assert!(!after(
+            (Plain::COMPUTE_CONSTANT as u64, &[0, 7, CLOSE]),
+            CLOSE,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn work_is_done_each_time() {
+        for op in [
+            Plain::DRAW,
+            Plain::DISPATCH,
+            Plain::COPY_RESOURCE,
+            Plain::WRITE32,
+            Plain::SYNC,
+        ] {
+            let op = op as u64;
+            assert!(!after((op, &[1, 1, 1]), op, &[1, 1, 1]));
+        }
+        assert!(!after((CLOSE, &[]), CLOSE, &[]));
+    }
+
+    #[test]
+    fn nothing_may_be_written_between() {
+        let table = Plain::GRAPHICS_TABLE as u64;
+        let (mut words, last) = written(table, &[2, 0x5000]);
+        words.push(0);
+        assert!(!repeats(&words, last, table, &[2, 0x5000]));
+        assert!(!repeats(&words, None, table, &[2, 0x5000]));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// The pipeline the tests take for one of the bake's.
+    pub(super) const BAKE: This = 0x1000 as This;
+
+    /// What the tests' translation saw: the value of each `TOPOLOGY` call,
+    /// and whether the title's thread translated it.
+    static LOG: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+    thread_local! { static TITLE: Cell<bool> = const { Cell::new(false) }; }
+
+    /// [`super::translate`] in the tests: no list is made, the calls are
+    /// written into [`LOG`].
+    pub(super) fn translate(_list: This, stream: &[u64]) -> (u64, bool) {
+        let (mut i, mut calls, mut closed) = (0, 0, false);
+        while i < stream.len() {
+            let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+            let w = &stream[i + 1..i + 1 + len];
+            i += 1 + len;
+            calls += 1;
+            if op == CLOSE {
+                closed = true;
+            } else if op == Plain::TOPOLOGY as u64 {
+                held(&LOG).push((w[0], TITLE.get()));
+            }
+        }
+        (calls, closed)
+    }
+
+    /// A list that binds a pipeline of the bake is translated at the
+    /// title's calls from there on, after what it and other lists handed
+    /// over before, and written down again once it binds another; the
+    /// other lists are not.
+    #[test]
+    fn a_bake_is_translated_at_the_call_after_what_came_before() {
+        TITLE.set(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        // A slow thread of ours.
+        let worker = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let next = {
+                        let ready = held(&READY);
+                        let (mut ready, _) = WORK
+                            .wait_timeout_while(ready, std::time::Duration::from_millis(10), |r| r.is_empty())
+                            .unwrap_or_else(|e| e.into_inner());
+                        ready.pop_front()
+                    };
+                    match next {
+                        Some(r) => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            r.run();
+                        }
+                        None if stop.load(Acquire) => break,
+                        None => {}
+                    }
+                }
+            })
+        };
+        let topology = Plain::TOPOLOGY as u64;
+        let (mut a, mut b) = (Front::default(), Front::default());
+        a.begin(0, std::ptr::null());
+        b.begin(0, std::ptr::null());
+        b.put(topology, &[1]);
+        b.hand_over();
+        a.put(topology, &[2]);
+        assert!(held(&LOG).is_empty());
+        a.bound(bakes(BAKE));
+        {
+            let mut log = held(&LOG).clone();
+            log.sort();
+            assert_eq!(log, [(1, false), (2, false)]);
+        }
+        a.put(topology, &[3]);
+        assert_eq!(held(&LOG).last(), Some(&(3, true)));
+        b.put(topology, &[4]);
+        a.bound(bakes(std::ptr::null()));
+        a.put(topology, &[5]);
+        assert_eq!(held(&LOG).len(), 3);
+        a.close();
+        b.close();
+        a.recording.as_ref().unwrap().wait();
+        b.recording.as_ref().unwrap().wait();
+        let log = held(&LOG).clone();
+        assert_eq!(log.len(), 5);
+        assert!(log[3..].contains(&(4, false)) && log[3..].contains(&(5, false)));
+        stop.store(true, Release);
+        worker.join().unwrap();
+    }
 
     /// Every method of the tables that records is written down too: what is
     /// left in both tables alike records nothing.
@@ -1426,50 +1482,55 @@ mod tests {
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
     }
 
+    /// Work of ours written down in a stream is taken out of it once: run
+    /// on the list the stream is translated on, or dropped unrun when the
+    /// recording was let go of (or there is no host list).
+    #[test]
+    fn external_work_is_taken_out_once() {
+        use std::sync::atomic::AtomicUsize;
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let make = || -> super::super::External {
+            let guard = Counted(dropped.clone());
+            let ran = ran.clone();
+            Box::new(move |_| {
+                let _kept = &guard;
+                ran.fetch_add(1, Relaxed);
+                true
+            })
+        };
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let s = std::mem::take(&mut f.words);
+        let (calls, closed) = super::translate(std::ptr::null(), &s, || true);
+        assert_eq!((calls, closed), (3, false));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
+        // Not let go of, but without a host list behind it: dropped unrun.
+        f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
+        let s = std::mem::take(&mut f.words);
+        assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false));
+        assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
+        f.recording = None;
+    }
+
     /// A view's record is the one at the call, also if its slot is written
     /// again right after.
     #[test]
+    #[allow(unused_assignments)] // slot[1] is written only to show the record keeps what was there at the call
     fn a_target_is_the_one_at_the_call() {
         let mut slot = [0x5256_5476u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let kept = record(slot.as_ptr() as u64);
-        slot[1] = 99;
-        assert_eq!(slot[1], 99);
+        std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
-    }
-
-    /// R2 / M4: `Recording::on_done` invokes immediately if already done, or
-    /// once translation completes; `claim_prep` succeeds at most once.
-    #[test]
-    fn recording_on_done_and_claim_prep() {
-        let rec = Arc::new(Recording::new(0));
-        assert!(rec.claim_prep());
-        assert!(!rec.claim_prep(), "second claim on the same recording must fail");
-
-        let fired = Arc::new(AtomicU64::new(0));
-        let f1 = fired.clone();
-        rec.on_done(move || {
-            f1.fetch_add(1, Relaxed);
-        });
-        assert_eq!(fired.load(Relaxed), 0);
-
-        // Simulate translation completion.
-        let callbacks = {
-            let mut inner = held(&rec.inner);
-            inner.closed = true;
-            rec.done.store(true, Release);
-            std::mem::take(&mut inner.on_done)
-        };
-        for cb in callbacks {
-            cb();
-        }
-        assert_eq!(fired.load(Relaxed), 1);
-
-        // Registering after completion fires immediately on the caller thread.
-        let f2 = fired.clone();
-        rec.on_done(move || {
-            f2.fetch_add(10, Relaxed);
-        });
-        assert_eq!(fired.load(Relaxed), 11);
     }
 }

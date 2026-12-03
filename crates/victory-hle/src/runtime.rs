@@ -11,14 +11,6 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 pub fn set_main_image(base: usize) {
     MAIN_IMAGE_BASE.store(base, Ordering::Release);
     crate::image_watch::start(base);
-    #[cfg(windows)]
-    crate::title_stream::start(base);
-    #[cfg(windows)]
-    crate::title_settings::start(base);
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    crate::title_cheats::start(base);
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    crate::bench::start(base);
 }
 
 pub fn main_image() -> Option<usize> {
@@ -53,6 +45,33 @@ pub fn image_path(base: usize) -> Option<PathBuf> {
         .iter()
         .find(|(b, _)| *b == base)
         .map(|(_, p)| p.clone())
+}
+
+/// The title image (main image or a title DLL we mapped) that `address`
+/// lies in, by each image's `SizeOfImage`. The host loader does not know
+/// these images, so it cannot answer this itself.
+pub fn image_containing(address: usize) -> Option<usize> {
+    let size = |base: usize| -> usize {
+        // SAFETY: a mapped image keeps its headers: `e_lfanew` at 0x3c, and
+        // the 64-bit optional header's `SizeOfImage` at NT headers + 0x50.
+        unsafe {
+            let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+            ((nt + 0x50) as *const u32).read_unaligned() as usize
+        }
+    };
+    let bases: Vec<usize> = {
+        let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
+        paths.iter().map(|(b, _)| *b).chain(main_image()).collect()
+    };
+    bases
+        .into_iter()
+        .find(|&base| address >= base && address - base < size(base))
+}
+
+/// The folder of the title's executable, where its DLLs are; none before
+/// the main image is mapped.
+pub fn title_dir() -> Option<PathBuf> {
+    Some(image_path(main_image()?)?.parent()?.to_owned())
 }
 
 /// The title image whose original file is called `file` (any case).
@@ -117,12 +136,12 @@ impl Title {
                 .map(|(_, text)| text.as_str())
         };
         let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
-        let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
+        let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse::<u64>().ok());
         Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            storage_bytes: storage_mb.unwrap_or(0).saturating_mul(1 << 20),
         }
     }
 
@@ -130,6 +149,12 @@ impl Title {
     /// data directory, never the cache.
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
+    }
+
+    /// Where screenshots the title takes go (`XAppCaptureTakeScreenshot`):
+    /// beside the saves.
+    pub fn screenshots(&self) -> PathBuf {
+        self.storage.with_file_name("screenshots")
     }
 }
 
@@ -277,6 +302,7 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
     ahead_of_other_programs();
+    victory_gpu::place_process();
 }
 
 /// The title's streaming thread runs below normal priority (on the console
@@ -322,6 +348,15 @@ mod tests {
         assert_eq!((t.id, t.storage_bytes), (0x639A_A8DD, 1024 << 20));
         assert_eq!(t.store_id, "9&C");
         assert_eq!(Title::from_manifest("").storage_bytes, 0);
+    }
+
+    #[test]
+    fn storage_quota_conversion_saturates_instead_of_wrapping() {
+        let text = format!(
+            "<Game><PersistentLocalStorage><SizeMB>{}</SizeMB></PersistentLocalStorage></Game>",
+            u64::MAX
+        );
+        assert_eq!(Title::from_manifest(&text).storage_bytes, u64::MAX);
     }
 
     #[test]

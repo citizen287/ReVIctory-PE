@@ -10,12 +10,17 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (The two largest files of source are the translator's lowering, `crates/victory-shader/src/emit/lower.rs`,
+// 688 KiB, and `crates/victory-gpu/src/host.rs`, 593 KiB, on 2026-11-29; the first grew from 570 to
+// 688 KiB in four days.)
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    // Linux Wine interoperability patch and our synthetic native fixture.
+    // These remain subject to every size, text, magic and encoded-data check.
+    "c", "patch",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -29,68 +34,10 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[
-    (
-        "crates/victory-formats/src/bcpack-tables.bin",
-        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-    ),
-    (
-        "bin/fidelityfx-2.4.0/amd_fidelityfx_loader_dx12.dll",
-        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: the PC upscaler's loader (owner's decision, 2026-11-28)",
-    ),
-    (
-        "bin/fidelityfx-2.4.0/amd_fidelityfx_upscaler_dx12.dll",
-        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR 3.1 and 4 (owner's decision, 2026-11-28)",
-    ),
-    (
-        "bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll",
-        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR frame generation (owner's decision, 2026-11-28)",
-    ),
-    (
-        "bin/streamline/sl.interposer.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: Streamline interposer (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.common.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: Streamline common runtime (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.dlss.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Super Resolution plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.dlss_d.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Ray Reconstruction plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.dlss_g.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Frame Generation plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.nis.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NIS plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.pcl.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NVIDIA PC Latency plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.reflex.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NVIDIA Reflex plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/nvngx_dlss.dll",
-        "NVIDIA's signed NGX DLSS Super Resolution redistributable, not from the game (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/nvngx_dlssd.dll",
-        "NVIDIA's signed NGX DLSS Ray Reconstruction redistributable, not from the game (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/nvngx_dlssg.dll",
-        "NVIDIA's signed NGX DLSS Frame Generation redistributable, not from the game (owner's decision, 2026-12-02)",
-    ),
-];
+const EXCEPTIONS: &[(&str, &str)] = &[(
+    "crates/victory-formats/src/bcpack-tables.bin",
+    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+)];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -147,7 +94,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     )
 }
 
-pub(crate) fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
+fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
     let git = |args: &[&str]| -> Result<Option<Vec<String>>> {
         let out = Command::new("git")
             .args(args)
@@ -206,7 +153,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let allowed = ALLOWED_NAMES.contains(&name)
+    // The launcher ships the root bindings.ini as its default key bindings.
+    let allowed = path == "bindings.ini"
+        || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -294,10 +243,30 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        assert!(check("bindings.ini", b"MoveUp = W\n").is_empty());
+    }
+
+    #[test]
+    fn native_interoperability_sources_still_enforce_content_checks() {
+        for path in ["tests/linux/views.c", "patches/views.patch"] {
+            assert!(check(path, b"/* synthetic interoperability source */\n").is_empty());
+            assert!(!check(path, b"MZ\x90\0").is_empty());
+            assert!(!check(path, &[0, 1, 2, 3]).is_empty());
+            assert!(!check(path, "ab".repeat(300).as_bytes()).is_empty());
+        }
+    }
+
+    #[test]
+    fn accepts_only_the_root_bindings_template_with_content_checks() {
+        assert!(check("bindings.ini", b"MoveUp = W\n").is_empty());
+        assert!(!check("other/bindings.ini", b"MoveUp = W\n").is_empty());
+        assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
     }
 
     #[test]
     fn rejects_game_like_files() {
+        assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
+        assert!(!check("assets/bindings.ini", b"MoveUp = W\n").is_empty());
         assert!(!check("assets/tex.dds", b"DDS \x7c\0\0\0").is_empty());
         assert!(
             !check("notes.txt", b"MZ\x90\0").is_empty(),

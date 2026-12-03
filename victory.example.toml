@@ -7,23 +7,16 @@
 # Your own dump of the title.     env: VICTORY_GAME_DIR
 game_dir = 'D:\victory-data\game'
 
-# AMD's PC FidelityFX upscaler for -Fsr3 / -Fsr4K: the folder holding
-# amd_fidelityfx_upscaler_dx12.dll from the FidelityFX SDK's
-# Kits\FidelityFX\signedbin (2.4.0 holds FSR 3.1 and 4).   env: VICTORY_FIDELITYFX_DIR
-# For -FrameGen it also holds amd_fidelityfx_framegeneration_dx12.dll from there.
-# fidelityfx_dir = 'C:\victory-data\fidelityfx-2.4.0'
-
-# NVIDIA Streamline SDK DLLs for -Dlss / -DlssFrameGen on GeForce RTX GPUs:
-# the folder holding sl.interposer.dll, sl.common.dll, sl.dlss.dll, nvngx_dlss.dll
-# (and sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll, nvngx_dlssg.dll for Frame Gen).
-# env: VICTORY_STREAMLINE_DIR
-# streamline_dir = 'C:\victory-data\streamline'
-
-# Derived data. Default: %LOCALAPPDATA%\revictory\cache.   env: VICTORY_CACHE_DIR
+# Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
 
+# Wine: setting this directory opts in to sparse physical-page pool files.
+# VICTORY_FILE_BACKED_PAGES=0 disables; =1 uses this or <cache_dir>\physical-pages.
+# The default remains pagefile backing and does not change Wine's /tmp use.
+# physical_pages_dir = 'D:\victory-data\cache\physical-pages'
+
 # What titles save (persistent local storage), kept apart from the cache.
-# Default: %LOCALAPPDATA%\revictory\data.   env: VICTORY_DATA_DIR
+# Default: %LOCALAPPDATA%\victory\data.   env: VICTORY_DATA_DIR
 # data_dir = 'D:\victory-data\data'
 
 # Other Xbox Series titles used to test platform-level code.

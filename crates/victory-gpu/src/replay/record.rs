@@ -1076,6 +1076,8 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         ID3D12GraphicsCommandList_Vtbl.SetPipelineState = set_pipeline
     );
     set!(t, ID3D12GraphicsCommandList_Vtbl.ResourceBarrier = barrier);
+    set!(t, ID3D12GraphicsCommandList7_Vtbl.Barrier = enhanced_barrier);
+    set!(t, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat = clear_uav_float);
     set!(
         t,
         ID3D12GraphicsCommandList_Vtbl.SetDescriptorHeaps = set_heaps
@@ -1180,7 +1182,6 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         t,
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
-    set!(t, ID3D12GraphicsCommandList7_Vtbl.Barrier = enhanced_barrier);
     let _ = list_rest(t);
 }
 
@@ -1191,7 +1192,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList_Vtbl.ExecuteBundle,
         ID3D12GraphicsCommandList_Vtbl.SOSetTargets,
         ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewUint,
-        ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat,
         ID3D12GraphicsCommandList_Vtbl.SetPredication,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT,
         ID3D12GraphicsCommandList1_Vtbl.AtomicCopyBufferUINT64,
@@ -2317,66 +2317,29 @@ unsafe extern "system" fn barrier(this: Ptr, n: u32, all: *const D3D12_RESOURCE_
     }
 }
 
-/// An enhanced `Barrier` call: the host layer makes global ones (a wait for
-/// all work, and the precise barriers of `VICTORY_PRECISE_BARRIERS`).
 unsafe extern "system" fn enhanced_barrier(this: Ptr, n: u32, groups: *const D3D12_BARRIER_GROUP) {
-    // SAFETY: as above; a group's type says which of its parts holds, and
-    // each part has its count.
+    // SAFETY: the original call owns these arrays for the duration of the hook.
     unsafe {
         own!(this, ID3D12GraphicsCommandList7_Vtbl.Barrier)(this, n, groups);
-        let read = |r: &Recorder| {
-            let (mut globals, mut buffers, mut textures) = (Vec::new(), Vec::new(), Vec::new());
-            for g in std::slice::from_raw_parts(groups, n as usize) {
-                let count = g.NumBarriers as usize;
-                match g.Type {
-                    D3D12_BARRIER_TYPE_GLOBAL => {
-                        for b in std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, count) {
-                            globals.push([
-                                b.SyncBefore.0 as u32,
-                                b.SyncAfter.0 as u32,
-                                b.AccessBefore.0 as u32,
-                                b.AccessAfter.0 as u32,
-                            ]);
-                        }
-                    }
-                    D3D12_BARRIER_TYPE_BUFFER => {
-                        for b in std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, count) {
-                            buffers.push(wire::BufferBarrier {
-                                sync: [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
-                                access: [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
-                                res: r.resource(std::mem::transmute_copy::<_, Ptr>(&b.pResource)),
-                                offset: b.Offset,
-                                size: b.Size,
-                            });
-                        }
-                    }
-                    _ => {
-                        for b in std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, count) {
-                            let s = &b.Subresources;
-                            textures.push(wire::TextureBarrier {
-                                sync: [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
-                                access: [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
-                                layout: [b.LayoutBefore.0 as u32, b.LayoutAfter.0 as u32],
-                                res: r.resource(std::mem::transmute_copy::<_, Ptr>(&b.pResource)),
-                                subs: [
-                                    s.IndexOrFirstMipLevel,
-                                    s.NumMipLevels,
-                                    s.FirstArraySlice,
-                                    s.NumArraySlices,
-                                    s.FirstPlane,
-                                    s.NumPlanes,
-                                ],
-                                flags: b.Flags.0 as u32,
-                            });
-                        }
-                    }
-                }
+        if n == 0 {
+            return;
+        }
+        // This is the full-queue synchronization emitted by host::place.
+        let first = &*groups;
+        if n == 1 && first.Type == D3D12_BARRIER_TYPE_GLOBAL && first.NumBarriers == 1 {
+            let barrier = &*first.Anonymous.pGlobalBarriers;
+            if barrier.SyncBefore == D3D12_BARRIER_SYNC_ALL
+                && barrier.SyncAfter == D3D12_BARRIER_SYNC_ALL
+                && barrier.AccessBefore == D3D12_BARRIER_ACCESS_COMMON
+                && barrier.AccessAfter == D3D12_BARRIER_ACCESS_COMMON
+            {
+                note(this, |_| Cmd::GlobalSync {});
+                return;
             }
-            Cmd::Enhanced { globals, buffers, textures }
-        };
-        // (Layouts of textures are not states the replay follows: such a
-        // call is replayed as recorded.)
-        note(this, read);
+        }
+        if let Some((r, _)) = of(this) {
+            r.problem("unsupported enhanced Barrier call is not recorded");
+        }
     }
 }
 
@@ -2672,6 +2635,44 @@ unsafe extern "system" fn clear_target(
             color: color.cast::<[f32; 4]>().read(),
             rects: rects(n, all),
         });
+    }
+}
+
+unsafe extern "system" fn clear_uav_float(
+    this: Ptr,
+    gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
+    cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+    res: Ptr,
+    color: *const f32,
+    n: u32,
+    all: *const RECT,
+) {
+    // SAFETY: the original call's pointers live through this hook.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList_Vtbl.ClearUnorderedAccessViewFloat)(
+            this, gpu, cpu, res, color, n, all,
+        );
+        if let Some((r, state)) = of(this)
+            && r.armed.load(Ordering::Relaxed)
+        {
+            let gpu_slot = read(&r.descriptors).gpu(gpu.ptr).map(|(h, i)| (h.id, i));
+            let view = r.view(cpu.ptr);
+            if let Some((heap, index)) = gpu_slot
+                && view.kind == slot::UAV
+                && view.res != NONE
+                && view.res == r.resource(res)
+            {
+                state.push(&Cmd::ClearUavFloat {
+                    heap,
+                    index,
+                    view,
+                    color: color.cast::<[f32; 4]>().read(),
+                    rects: rects(n, all),
+                });
+            } else {
+                r.problem("a floating-point UAV clear has an untracked resource or descriptor");
+            }
+        }
     }
 }
 

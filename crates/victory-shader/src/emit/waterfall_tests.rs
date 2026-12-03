@@ -16,6 +16,10 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
+    build_with_handles(words, buffers, 1)
+}
+
+fn build_with_handles(words: &[u32], buffers: bool, nonuniform: u32) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -71,9 +75,10 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         mesh_stride: 0,
     })
     .expect("lower");
-    // One access with each lane's own heap index, no wave operation.
-    assert_eq!(lowered.nonuniform_handles, 1);
-    assert!(!lowered.wave_ops);
+    // Per-lane handles need no wave operation; uniform feedback elects
+    // the first active lane before entering its atomic guard.
+    assert_eq!(lowered.nonuniform_handles, nonuniform);
+    assert_eq!(lowered.wave_ops, nonuniform == 0 && lower::sampled_marks_on());
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -98,6 +103,13 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
+    run_with_feedback(shader, views, None)
+        .into_iter()
+        .map(|(label, words)| (label, words[0].clone()))
+        .collect()
+}
+
+fn run_with_feedback(shader: &HostShader, views: &[View], fill: Option<u32>) -> Vec<(&'static str, Vec<Vec<u32>>)> {
     let samplers = [D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -133,8 +145,10 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             ud[u.index as usize] = 0;
         }
         let mut roots = vec![(0, Root::Constants(ud))];
-        if let Some(table) = slot_table(shader, views) {
-            roots.push(table);
+        if let Some(fill) = fill {
+            assert!(shader.root_cbvs.is_empty() && shader.root_srvs.is_empty());
+            assert_eq!(shader.root_uavs, [super::shader::SLOT_SAMPLED]);
+            roots.push((1, Root::Uav(vec![fill; super::shader::SAMPLED_MARKS as usize])));
         }
         let words = host
             .dispatch(
@@ -148,48 +162,9 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
                 },
             )
             .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        out.push((label, words[0].clone()));
+        out.push((label, words));
     }
     out
-}
-
-/// The host's table by heap slot (`shader::SLOT_STRIDES`) as the host fills
-/// it for `views` at heap indices 0.. (strides and sizes of buffer views),
-/// with its root parameter index, if `shader` reads it. The harness's root
-/// signature lists the user data first, then root views by slot and kind.
-fn slot_table(shader: &HostShader, views: &[View]) -> Option<(u32, Root)> {
-    use super::{SLOT_STRIDES, VIEW_SIZES};
-    if !shader.root_srvs.contains(&SLOT_STRIDES) {
-        return None;
-    }
-    let mut params: Vec<(u8, u8)> = (shader.root_cbvs.iter().map(|&r| (r, 0)))
-        .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
-        .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
-        .collect();
-    params.sort_unstable();
-    params.dedup();
-    let at = params.iter().position(|&p| p == (SLOT_STRIDES, 1))?;
-    let sizes = VIEW_SIZES as usize / 4;
-    let mut data = vec![0u32; sizes + views.len()];
-    for (slot, view) in views.iter().enumerate() {
-        let (stride, bytes) = match view {
-            View::Buffer { data, stride } => (
-                match *stride {
-                    Stride::Raw => 1,
-                    Stride::Typed => 16,
-                    Stride::Structured(n) | Stride::Format(_, n) => n,
-                },
-                4 * data.len() as u32,
-            ),
-            &View::RawUav(dwords) => (1, 4 * dwords),
-            &View::HalfUav(n) => (8, 8 * n),
-            View::Cbv(data) => (0, 4 * data.len() as u32),
-            _ => (0, 0),
-        };
-        data[slot] = stride;
-        data[sizes + slot] = bytes;
-    }
-    Some((1 + at as u32, Root::View { srv: true, data }))
 }
 
 /// The red channel each lane sampled from two 1x1 textures, red 1.0 at
@@ -216,6 +191,83 @@ fn lanes_sample_the_texture_their_if_else_arm_chose() {
         // Lanes below 16 took the first texture, the others the second.
         let want: Vec<f32> = (0..32).map(|l| if l < 16 { 1.0 } else { 2.0 }).collect();
         assert_eq!(red, want, "{label}");
+    }
+}
+
+/// With `VICTORY_SAMPLED_MARKS=1` a sample through a slot picked from the
+/// heap marks the slot in our root UAV, and the shader still validates
+/// (`build`); without it there is no such view.
+#[test]
+fn a_picked_texture_marks_its_slot_with_sampled_marks() {
+    use super::shader::SLOT_SAMPLED;
+    use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
+    let off = build(WATERFALL_JOINED_MIXED_WAVE32, false);
+    assert!(!off.root_uavs.contains(&SLOT_SAMPLED));
+    super::lower::SAMPLED_MARKS_HERE.set(Some(true));
+    let on = build(WATERFALL_JOINED_MIXED_WAVE32, false);
+    super::lower::SAMPLED_MARKS_HERE.set(None);
+    assert!(on.root_uavs.contains(&SLOT_SAMPLED));
+    assert_ne!(on.dxil, off.dxil);
+}
+
+/// Actual translated samples must preserve both the texels and every bit
+/// of the layer's feedback, including a wave whose first active lane is
+/// not lane zero. The bitmap is deliberately prefilled with unrelated bits.
+#[test]
+fn feedback_preserves_uniform_and_per_lane_samples() {
+    use crate::resource::tests::WATERFALL_JOINED_MIXED_WAVE32;
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) { lower::SAMPLED_MARKS_HERE.set(self.0); }
+    }
+    let _restore = Restore(lower::SAMPLED_MARKS_HERE.replace(Some(true)));
+    let first = [[1.0f32, 0.0, 0.0, 1.0]];
+    let second = [[2.0f32, 0.0, 0.0, 1.0]];
+    let views = [View::Texture(1, 1, &first), View::Texture(1, 1, &second), View::RawUav(32)];
+    for case in 0..3 {
+        // Synthetic uniform descriptor from s[24:31], with the same table,
+        // sampler and lane-addressed output layout as the waterfall fixture.
+        let mut words = vec![
+            0xBE84_0300, 0xBE85_0380, 0xBE86_0301, 0xBE87_0380,
+            0xF40C_0602, 0xFA00_0000, // texture table entry zero
+            0xF408_0203, 0xFA00_0000, // sampler
+            0xF408_0A02, 0xFA00_0040, // raw output UAV
+            0x7E04_0D00, 0x7E06_0302, 0x3420_0082,
+            0xBF8C_C07F,
+        ];
+        if case == 1 {
+            words.extend_from_slice(&[
+                0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+                0xBE94_3C6A, // save EXEC and keep lanes below 16
+                0x897E_147E, // complement: only lanes 16..31 active
+            ]);
+        }
+        words.extend_from_slice(&[
+            0xF09C_0F08, 0x0046_0C02, // sample_lz s[24:31], s[8:11]
+            0xBF8C_3F70,
+            0xE070_1000, 0x800A_0C10, // buffer_store v12 at lane * 4
+            0xBF81_0000,
+        ]);
+        let shader = if case == 2 { build(WATERFALL_JOINED_MIXED_WAVE32, false) }
+            else { build_with_handles(&words, false, 0) };
+        let expected: Vec<u32> = (0..32).map(|lane| {
+            let red = match case {
+                0 => 1.0f32,
+                1 => if lane < 16 { 0.0 } else { 1.0 },
+                _ => match lane { 0..16 => [1.0, 2.0][lane & 1], 16..24 => 1.0, _ => 2.0 },
+            };
+            red.to_bits()
+        }).collect();
+        for fill in [0u32, 0x55555555, u32::MAX] {
+            for (label, outputs) in run_with_feedback(&shader, &views, Some(fill)) {
+                assert_eq!(outputs.len(), 2);
+                assert_eq!(outputs[0], expected, "{label} case={case} fill={fill:x}");
+                let mut want = vec![fill; super::shader::SAMPLED_MARKS as usize];
+                want[0] |= if case == 2 { 3 } else { 1 };
+                assert_eq!(outputs[1], want, "{label} bitmap case={case} fill={fill:x}");
+                eprintln!("feedback translator {label}: case={case} fill={fill:08x} full bitmap and texels agree");
+            }
+        }
     }
 }
 

@@ -1,7 +1,5 @@
 //! Survey shader containers: bitcode, console additions and native code.
 
-pub(crate) mod scan;
-
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -45,13 +43,37 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
+        .filter_map(|offset| {
+            let tail = &data[offset..];
+            // DXBC total size, validated below. Hash the container, not the
+            // rest of its carrier, so offline warming uses the runtime key.
+            let size = u32::from_le_bytes(tail.get(0x18..0x1c)?.try_into().ok()?) as usize;
+            let data = tail.get(..size)?;
+            Container::parse(data).ok()?;
+            Some(Source::Raw { offset, data })
         });
     out.extend(raw);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sources;
+
+    #[test]
+    fn embedded_containers_keep_runtime_hashes() {
+        // A 32-byte DXBC with no parts; the scan should not add carrier bytes.
+        let shader = b"DXBC\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x20\0\0\0\0\0\0\0";
+        let first = [b"MZ".as_slice(), shader, b"first suffix"].concat();
+        let second = [b"PE header".as_slice(), shader, b"other suffix", b"DXBC"].concat();
+        let runtime_hash = blake3::hash(shader);
+        for (carrier, label) in [(&first, "@0x2"), (&second, "@0x9")] {
+            let entries = sources(carrier);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].label(), label);
+            assert_eq!(blake3::hash(&entries[0].bytes().unwrap()), runtime_hash);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -73,19 +95,48 @@ struct Totals {
     files_with_shaders: usize,
 }
 
-pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf>) -> Result<()> {
+pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let mut t = Totals::default();
-    let mut census = ops.as_ref().map(|_| OpCensus::default());
-    let mut scan = scan::FileScan::new(MAX_FILE, verbose);
+    // `VICTORY_SHADER_ONLY=<hash>,<hash>`: only the containers with these hashes (the 16
+    // digits a run's log names a shader by); `VICTORY_SHADER_SAVE=<folder>`: each one's
+    // bytes written there as `<hash>.bin`.
+    let only: Option<Vec<String>> = std::env::var("VICTORY_SHADER_ONLY")
+        .ok()
+        .map(|v| v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
+    let save = std::env::var_os("VICTORY_SHADER_SAVE").map(PathBuf::from);
     for root in &paths {
-        for (path, data) in scan.files(root) {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE {
+                eprintln!("skipping large file {}", path.display());
+                continue;
+            }
+            let Ok(data) = std::fs::read(path) else {
+                continue;
+            };
             let mut found_here = 0;
             for source in sources(&data) {
                 let Some(bytes) = source.bytes() else {
                     eprintln!("corrupt record {}{}", path.display(), source.label());
                     continue;
                 };
+                if let Some(only) = &only {
+                    let hash = blake3::hash(&bytes).to_hex();
+                    if !only.iter().any(|h| h == &hash[..16]) {
+                        continue;
+                    }
+                    if let Some(dir) = &save {
+                        std::fs::create_dir_all(dir)?;
+                        std::fs::write(dir.join(format!("{}.bin", &hash[..16])), &bytes)?;
+                    }
+                }
                 let Ok(container) = Container::parse(&bytes) else {
                     continue;
                 };
@@ -100,19 +151,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf
                     Some(Ok(programs)) if !programs.is_empty() => {
                         t.with_native += 1;
                         let mut list = Vec::new();
-                        let notes = if disasm {
-                            dxil.and_then(|p| victory_shader::program_notes(p.data).ok()).unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        for (k, n) in programs.iter().enumerate() {
-                            if let Some(note) = notes.get(k).filter(|note| note.stage == n.stage) {
-                                listing.push(format!(
-                                    "    {:?} float mode {:#x}, dx10 clamp {}, ieee {}",
-                                    note.stage, note.float_mode, note.dx10_clamp, note.ieee_mode
-                                ));
-                                listing.extend(note.descriptor_loads.iter().map(|d| format!("    {d:?}")));
-                            }
+                        for n in &programs {
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
                             if disasm {
@@ -124,11 +163,6 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf
                                 Ok(insts) => {
                                     t.decoded += 1;
                                     t.instructions += insts.len();
-                                    if let Some(census) = census.as_mut() {
-                                        let hash = blake3::hash(&bytes).to_hex();
-                                        let example = format!("{} {:?}", &hash[..16], n.stage);
-                                        census.add(&insts, n.wave64, &example);
-                                    }
                                     for i in insts.iter().filter(|i| i.name().is_none()) {
                                         let key = format!("{:?} {:#x}", i.encoding, i.opcode);
                                         *t.unnamed.entry(key).or_default() += 1;
@@ -225,46 +259,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf
     if t.containers == 0 {
         println!("(none found: shaders may sit in compressed or encrypted archives)");
     }
-    println!("{scan}");
-    if let (Some(census), Some(path)) = (census, ops) {
-        let n = census.write(&path)?;
-        println!("{n} opcode signatures written to {}", path.display());
-    }
     Ok(())
-}
-
-/// Opcode uses by signature ([`gfx10::signature`]), for `--ops`.
-#[derive(Default)]
-struct OpCensus {
-    /// Uses, programs, an example program.
-    by: std::collections::HashMap<String, (u64, u64, String)>,
-}
-
-impl OpCensus {
-    fn add(&mut self, insts: &[Instruction], wave64: bool, example: &str) {
-        let mut here = std::collections::HashSet::new();
-        for i in insts {
-            let sig = gfx10::signature::signature(i, wave64);
-            let e = self.by.entry(sig.clone()).or_insert_with(|| (0, 0, example.to_owned()));
-            e.0 += 1;
-            if here.insert(sig) {
-                e.1 += 1;
-            }
-        }
-    }
-
-    fn write(&self, path: &std::path::Path) -> Result<usize> {
-        use std::io::Write as _;
-        let mut rows: Vec<_> = self.by.iter().collect();
-        rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(b.0)));
-        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(out, "uses\tprograms\texample\tsignature")?;
-        for (sig, (uses, programs, example)) in &rows {
-            writeln!(out, "{uses}\t{programs}\t{example}\t{sig}")?;
-        }
-        out.flush()?;
-        Ok(rows.len())
-    }
 }
 
 fn format_instruction(i: &Instruction, wave64: bool) -> String {

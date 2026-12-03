@@ -1,30 +1,43 @@
-//! Static samplers given to the card's driver in one order in every process
-//! under `VICTORY_NVIDIA`.
+//! Static samplers given to the card's driver in one order in every process.
 //!
-//! NVIDIA's D3D12 driver stores static samplers in an internal table indexed by
-//! the order in which a process first creates each sampler, and bakes those
-//! table indices into compiled pipelines stored in `ID3D12PipelineLibrary` and
-//! in the driver's disk cache. Because title pipelines are compiled on worker
-//! threads in nondeterministic order, two problems occur on NVIDIA without a
-//! fixed priming order:
-//! 1. Pipelines loaded from `ID3D12PipelineLibrary` in a later process sample
-//!    textures/LUTs through the wrong static sampler (wrong filtering,
-//!    clamping, border color, or color-grading LUT).
-//! 2. Unloaded pipelines miss the driver's disk cache and recompile every
-//!    launch.
+//! The driver (NVIDIA, 4070 SUPER) keeps static samplers in a table of its
+//! own, in the order in which a process first makes each, and a compiled
+//! pipeline holds its samplers' places in that table (`library`'s
+//! `with_static_samplers`). The driver's cache on disk finds a pipeline again
+//! only where those places are the same. The title's pipelines are made by
+//! several threads in the order the title asks for them, so the places
+//! differed from run to run and from the processes of `victory warm`:
 //!
-//! Every distinct static sampler is recorded in [`FILE`] beside the pipeline
-//! library and primed in that fixed order immediately after `CreateDevice`
-//! ([`prime`]), before FSR/Streamline or any pipeline creates a static sampler.
-//! Pipelines whose static samplers are all primed keep the same table indices
-//! across processes and can be safely stored in and loaded from the pipeline
-//! library keyed by those indices ([`primed_places`]). Samplers first seen
-//! mid-run are appended to [`FILE`] so the next launch primes them too.
+//! - 120 pipelines made by `victory warm --these` from a folder never used
+//!   before: 13.6 s the first time, 0.6 s again in the same order, 2.5 s in
+//!   the reverse order (compiled again), 0.6 s in the reverse order again.
+//! - The title started to its menu from a folder whose pipelines `victory
+//!   warm` had all made: 15 pipelines a second with 12 processors busy for
+//!   13 s, on the first start and on every later one; the opening then ran
+//!   at 3 to 9 frames a second for 30 s with up to 900 draws dropped
+//!   (launcher run rel3, 2026-11-27). The driver's cache grew by 46 MB with
+//!   every such start. A folder used for two days of runs held 6.0 GB of
+//!   such variants and found most of them.
 //!
-//! Active only when `VICTORY_NVIDIA` is enabled (`VICTORY_SAMPLER_ORDER=0`
-//! disables it). Non-NVIDIA adapters are untouched.
+//! So every distinct static sampler is written to a list in the cache
+//! ([`FILE`], one line each, in the order first met), and every process
+//! makes them all in that order when its device is made ([`prime`]), in root
+//! signatures of their own that live as long as the process: a sampler's
+//! place is then its line in the list, whoever asks first. A sampler met
+//! later ([`know`]) is added at the end, by one process at a time. The title
+//! has 28 in all (the driver's table holds 2,032).
+//!
+//! `VICTORY_SAMPLER_ORDER=0`: in the order each process makes them, as before.
+//!
+//! The samplers made by [`prime`] hold the same places in every process: the
+//! first ones the driver is given, in the list's order. A pipeline whose
+//! samplers are all among them has the same places wherever it is made or
+//! loaded, so the pipeline library may keep it ([`primed_places`]). Those met
+//! later in a run may come after other static samplers of the layer's own
+//! (the composite's, the tiles') and are made in every run until a start
+//! primes them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, RwLock};
@@ -34,124 +47,115 @@ use victory_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The list of primed static samplers, beside the pipeline library.
+/// The list, beside the pipeline library.
 const FILE: &str = "static-samplers.txt";
 
-/// A static sampler descriptor as passed to D3D12: filter, address U/V/W,
-/// mip LOD bias bits, max anisotropy, comparison func, border color,
-/// min/max LOD bits.
+/// A sampler as the host is given it: filter, the three address modes, the
+/// LOD bias (bits), the anisotropy, the comparison, the border, the least
+/// and the greatest LOD (bits).
 type Words = [u32; 10];
 
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Samplers already created in this process, for [`know`]'s fast path.
+/// Those made so far in this process, for [`know`]'s quick answer.
 static SEEN: RwLock<Option<HashSet<Words>>> = RwLock::new(None);
 
 struct Made {
     known: HashSet<Words>,
-    /// Kept alive for the lifetime of the process so the driver preserves
-    /// each static sampler's internal table index.
+    /// The root signatures that hold them: kept, so that the driver keeps
+    /// their places.
     kept: Vec<ID3D12RootSignature>,
 }
 
-// SAFETY: D3D12 root signatures are free-threaded; these are only held alive.
+// SAFETY: D3D12 objects are free-threaded; these are only held.
 unsafe impl Send for Made {}
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
-/// Samplers primed at device creation and their fixed table indices.
-static PRIMED: OnceLock<HashMap<Words, u32>> = OnceLock::new();
+/// The samplers [`prime`] made and their places in the driver's table (the
+/// order they were made in), set once.
+static PRIMED: OnceLock<std::collections::HashMap<Words, u32>> = OnceLock::new();
 
-/// Cached `AnisoFilterWithPointMipSupported` capability for the active device.
-static ANISO_POINT_MIP: OnceLock<bool> = OnceLock::new();
-
-fn enabled_for(nvidia_mode: bool, env: Option<&str>) -> bool {
-    nvidia_mode && !matches!(env.map(str::trim), Some("0"))
+fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0"))
 }
 
-pub(crate) fn on() -> bool {
-    enabled_for(
-        victory_shader::emit::nvidia_mode(),
-        std::env::var("VICTORY_SAMPLER_ORDER").ok().as_deref(),
-    )
-}
-
-pub(crate) fn aniso_point_mip(device: &ID3D12Device) -> bool {
-    *ANISO_POINT_MIP.get_or_init(|| {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-        // SAFETY: feature query writes a struct of matching size.
-        unsafe {
-            device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS19,
-                (&raw mut options).cast(),
-                size_of_val(&options) as u32,
-            )
-        }
-        .is_ok()
-            && options.AnisoFilterWithPointMipSupported.as_bool()
-    })
-}
-
-/// Sets the folder holding [`FILE`] (the pipeline cache folder).
+/// The list is kept in `dir` (the pipelines' folder of the cache) from now on.
 pub(crate) fn use_folder(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
-/// Primes every static sampler listed in [`FILE`] in fixed order right after
-/// `CreateDevice`, before any other component creates a static sampler.
-pub(crate) fn prime(device: &ID3D12Device) {
+/// What `victory warm` adds to its fingerprint: pipelines made with the
+/// samplers in another order are not the driver's to find again.
+pub(crate) fn order() -> Vec<u8> {
     if !on() {
-        return;
+        return Vec::new();
     }
-    let _ = aniso_point_mip(device);
-    let (made, taken) = sync(device, &[]);
-    let places = taken.into_iter().zip(0u32..).collect();
-    let _ = PRIMED.set(places);
-    tracing::info!(
-        samplers = made,
-        "NVIDIA static samplers primed in deterministic order (VICTORY_SAMPLER_ORDER)"
-    );
+    // (The text names the scheme: changed when the samplers came to be made
+    // first of all, before Streamline has the device.)
+    let mut bytes = b"static samplers in one order, made first\n".to_vec();
+    if let Some(listed) = DIR.get().and_then(|d| std::fs::read(d.join(FILE)).ok()) {
+        bytes.extend(listed);
+    }
+    bytes
 }
 
-/// Returns the primed table indices of `samplers` if every sampler in the
-/// slice was primed at startup, or `None` if ordering is off, unprimed, or
-/// any sampler was first seen mid-run.
+/// Makes the samplers of the list, in its order: called when the device is
+/// made, before anything else has a static sampler.
+pub(crate) fn prime(device: &ID3D12Device) {
+    if on() {
+        let (made, new) = sync(device, &[]);
+        let places = new.into_iter().zip(0u32..).collect();
+        let _ = PRIMED.set(places);
+        tracing::info!(samplers = made, "static samplers made in the order of the cache's list");
+    }
+}
+
+/// The places of `samplers` in the driver's table where [`prime`] made them
+/// all, else `None` (the order off, not primed, or one met only in this run).
 pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
     if !on() {
         return None;
     }
     let primed = PRIMED.get()?;
-    let host = crate::host::made_host()?;
-    let supported = aniso_point_mip(&host.device);
+    let host = crate::host::host_made()?;
+    let supported = crate::sampler::aniso_point_mip(&host.device);
     samplers.iter().map(|s| primed.get(&words(s, supported)).copied()).collect()
 }
 
-/// Records `samplers` in [`FILE`] and creates them in deterministic order on
-/// the host device if not yet seen in this process.
+/// A shader with these static samplers is about to get a pipeline, or was
+/// translated: those not yet in the list are added to it and made.
 pub(crate) fn know(samplers: &[StaticSampler]) {
     if samplers.is_empty() || !on() {
         return;
     }
-    let Some(host) = crate::host::made_host() else { return };
-    let supported = aniso_point_mip(&host.device);
-    let list: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
+    // Not `host()`: a translation must not open the device.
+    let Some(host) = crate::host::host_made() else { return };
+    let supported = crate::sampler::aniso_point_mip(&host.device);
+    let words: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
     {
         let seen = SEEN.read().unwrap_or_else(|e| e.into_inner());
-        if seen.as_ref().is_some_and(|seen| list.iter().all(|w| seen.contains(w))) {
+        if seen.as_ref().is_some_and(|seen| words.iter().all(|w| seen.contains(w))) {
             return;
         }
     }
-    sync(&host.device, &list);
+    sync(&host.device, &words);
 }
 
-/// Records any static samplers embedded in an internal root signature blob
-/// (e.g. composer) before creating it so internal samplers also stay ordered.
+/// A root signature of the host's own (`blob`, compiled from a
+/// `[RootSignature]`) is about to be made: its static samplers take their
+/// places in the list like the title's. Left out, such a sampler is made
+/// where a process first asks for it (the composer's at the first present
+/// with two planes), and the title's samplers met after it take other places
+/// than in a process that asked for it later.
 pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
     if !on() {
         return;
     }
-    // SAFETY: `blob` stays alive through deserialization and reading.
-    let list: Vec<Words> = unsafe {
+    // SAFETY: the blob lives through the calls; the deserializer owns the
+    // description it hands back until it is dropped, after its last use.
+    let words: Vec<Words> = unsafe {
         let mut d: Option<ID3D12VersionedRootSignatureDeserializer> = None;
         let made = D3D12CreateVersionedRootSignatureDeserializer(
             blob.as_ptr().cast(),
@@ -160,11 +164,10 @@ pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
             std::ptr::from_mut(&mut d).cast(),
         );
         let Some(d) = d.filter(|_| made.is_ok()) else {
+            tracing::warn!(error = ?made, "a root signature of the host's own was not read: its static samplers are not in the list");
             return;
         };
-        let Ok(desc) = d.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) else {
-            return;
-        };
+        let Ok(desc) = d.GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1) else { return };
         let desc = &(*desc).Anonymous.Desc_1_1;
         if desc.NumStaticSamplers == 0 {
             return;
@@ -187,9 +190,7 @@ pub(crate) fn know_own(device: &ID3D12Device, blob: &[u8]) {
             })
             .collect()
     };
-    if !list.is_empty() {
-        sync(device, &list);
-    }
+    sync(device, &words);
 }
 
 fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
@@ -221,32 +222,32 @@ fn parse(line: &str) -> Option<Words> {
     given.next().is_none().then_some(words)
 }
 
+/// The list's file, open for this process alone (others wait in their own
+/// call of this), or `None` without a folder or after ten seconds.
 fn open_alone() -> Option<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
     let dir = DIR.get()?;
     let _ = std::fs::create_dir_all(dir);
     let began = Instant::now();
     loop {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(dir.join(FILE))
-        {
+        match std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(dir.join(FILE)) {
             Ok(file) => return Some(file),
-            Err(_) if began.elapsed() < Duration::from_secs(10) => {
+            Err(e) if began.elapsed() < Duration::from_secs(10) => {
+                // (32: another process has it open.)
+                let _ = e;
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => {
-                tracing::warn!(error = %e, "static sampler list could not be opened");
+                tracing::warn!(error = %e, "the list of static samplers could not be opened; their order is this process's own");
                 return None;
             }
         }
     }
 }
 
+/// Makes what the list holds and this process has not made yet, in the
+/// list's order, then `mine` where new (added to the list). How many this
+/// process has made in all, and those of this call the driver took, in order.
 fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
@@ -276,7 +277,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
                 made.kept.push(root);
                 taken.push(*w);
             }
-            Err(e) => tracing::warn!(error = %e, sampler = line(w), "primed static sampler refused"),
+            Err(e) => tracing::warn!(error = %e, sampler = line(w), "a static sampler of the list was refused"),
         }
     }
     if let Some(file) = &mut file
@@ -286,7 +287,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
             added.insert(0, '\n');
         }
         if let Err(e) = file.seek(SeekFrom::End(0)).and_then(|_| file.write_all(added.as_bytes())) {
-            tracing::warn!(error = %e, "static sampler list was not written");
+            tracing::warn!(error = %e, "the list of static samplers was not written");
         }
     }
     drop(file);
@@ -295,6 +296,7 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     (made.known.len(), taken)
 }
 
+/// A root signature with the one static sampler `w`.
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
@@ -321,8 +323,8 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
             },
         },
     };
-    // SAFETY: `desc` points at `sampler` for the call duration; serialized
-    // bytes are read before `blob` drops.
+    // SAFETY: the description points at `sampler`, which lives through the
+    // call; the blob is read in full before it is released.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
         D3D12SerializeVersionedRootSignature(&desc, &mut blob, None)?;
@@ -337,20 +339,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sampler_line_round_trips() {
+    fn a_line_reads_back_as_its_sampler() {
         let w: Words = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0x4140_0000];
         assert_eq!(parse(&line(&w)), Some(w));
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
-    }
-
-    #[test]
-    fn sampler_ordering_is_gated_by_nvidia_mode() {
-        assert!(!enabled_for(false, None));
-        assert!(!enabled_for(false, Some("1")));
-        assert!(enabled_for(true, None));
-        assert!(enabled_for(true, Some("1")));
-        assert!(!enabled_for(true, Some("0")));
     }
 }

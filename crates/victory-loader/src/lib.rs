@@ -22,29 +22,21 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 mod console_insn;
-pub mod constant_ring;
+#[cfg(windows)]
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
-pub mod detail;
+#[cfg(windows)]
+pub mod heap_sites;
 pub mod frame_rate;
-pub mod glass_ssr;
-#[cfg(windows)]
-mod minidump;
 pub mod prepare;
+#[cfg(any(windows, test))]
 pub(crate) mod publish;
-#[cfg(windows)]
-pub mod recomp;
-pub mod resolution;
 pub mod resolve;
-pub mod rt_preset;
-pub mod stream_limits;
-pub mod queue_hook;
-pub mod settings_hook;
-pub mod stream_pump;
-pub mod submit_merge;
-pub mod title_quality;
+pub mod scenes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -55,10 +47,6 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
-/// The title's TLS index and its rewritten TLS-array loads, for code of
-/// ours that reads the title's thread-local data or compares its code.
-#[cfg(windows)]
-pub use tls::{image_tls_index, is_redirected_load, is_tls_load, redirect_code, same_code};
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
@@ -68,8 +56,6 @@ mod windows;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
-#[cfg(windows)]
-pub use minidump::{watch_for_hangs, write_dumps_to};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
@@ -79,12 +65,15 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;
 #[cfg(windows)]
-pub use threads::{disable_thread_calls, set_before_thread_shutdown};
+pub use threads::disable_thread_calls;
+#[cfg(windows)]
+pub use threads::exit_notices;
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.

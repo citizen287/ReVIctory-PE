@@ -15,8 +15,7 @@
 //! ```
 
 mod fields;
-mod opcodes;
-pub mod signature;
+pub(crate) mod opcodes;
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
@@ -57,6 +56,10 @@ pub struct Instruction {
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
     pub words: Vec<u32>,
+    /// Added to the VGPR numbers [`Instruction::fields`] gives: (destinations,
+    /// sources). Machine words hold VGPRs 0-255; a rewritten program
+    /// (`crate::fold`) names VGPRs past those through a base.
+    pub vgpr_base: (u16, u16),
     /// [`name`] of `encoding` and `opcode`, resolved once at decode time.
     /// The translator asks about every instruction eight times; the table is
     /// a binary search.
@@ -66,7 +69,7 @@ pub struct Instruction {
 impl Instruction {
     /// An instruction of these words, its name resolved.
     pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
-        Self { offset, encoding, opcode, words, name: name(encoding, opcode) }
+        Self { offset, encoding, opcode, words, vgpr_base: (0, 0), name: name(encoding, opcode) }
     }
 
     /// AMD's name for the opcode, if it is in our table.
@@ -298,8 +301,41 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         encoding,
         opcode,
         words: (0..len).map(word).collect::<Result<_, _>>()?,
+        vgpr_base: (0, 0),
         name: name(encoding, opcode),
     })
+}
+
+/// The opcode `name` has in `encoding` (VOP3: also the VOPC, VOP2 and VOP1
+/// opcodes at their bases), the inverse of [`Instruction::name`].
+pub(crate) fn opcode(encoding: Encoding, name: &str) -> Option<u16> {
+    use opcodes as t;
+    let find = |table: &[(u16, &str)]| table.iter().find(|e| e.1 == name).map(|e| e.0);
+    match encoding {
+        Encoding::Sop2 => find(t::SOP2),
+        Encoding::Sopk => find(t::SOPK),
+        Encoding::Sop1 => find(t::SOP1),
+        Encoding::Sopc => find(t::SOPC),
+        Encoding::Sopp => find(t::SOPP),
+        Encoding::Smem => find(t::SMEM),
+        Encoding::Vop2 => find(t::VOP2),
+        Encoding::Vop1 => find(t::VOP1),
+        Encoding::Vopc => find(t::VOPC),
+        Encoding::Vop3 => find(t::VOP3)
+            .or_else(|| find(t::VOPC))
+            .or_else(|| find(t::VOP2).map(|o| o + 0x100))
+            .or_else(|| find(t::VOP1).map(|o| o + 0x180)),
+        Encoding::Vop3p => find(t::VOP3P),
+        Encoding::Vintrp => find(t::VINTRP),
+        Encoding::Ds => find(t::DS),
+        Encoding::Mubuf => find(t::MUBUF),
+        Encoding::Mtbuf => find(t::MTBUF),
+        Encoding::Mimg => find(t::MIMG),
+        Encoding::Exp => None,
+        Encoding::Flat => find(t::FLAT),
+        Encoding::Global => find(t::GLOBAL),
+        Encoding::Scratch => find(t::SCRATCH),
+    }
 }
 
 fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
@@ -336,28 +372,6 @@ fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
         .binary_search_by_key(&op, |&(o, _)| o)
         .ok()
         .map(|i| table[i].1)
-}
-
-/// The encoding and opcode of a VALU instruction by name, for tests that
-/// write programs: its VOP1, VOP2 or VOPC form where it has one (VOP3
-/// opcode: add 0x180, 0x100 or 0), else VOP3 or VOP3P.
-#[cfg(test)]
-pub(crate) fn valu_opcode(name: &str) -> Option<(Encoding, u16)> {
-    use opcodes as t;
-    [
-        (Encoding::Sop1, t::SOP1),
-        (Encoding::Sop2, t::SOP2),
-        (Encoding::Sopc, t::SOPC),
-        (Encoding::Sopk, t::SOPK),
-        (Encoding::Ds, t::DS),
-        (Encoding::Vop1, t::VOP1),
-        (Encoding::Vop2, t::VOP2),
-        (Encoding::Vopc, t::VOPC),
-        (Encoding::Vop3, t::VOP3),
-        (Encoding::Vop3p, t::VOP3P),
-    ]
-    .into_iter()
-    .find_map(|(e, table)| table.iter().find(|&&(_, n)| n == name).map(|&(o, _)| (e, o)))
 }
 
 fn isa(offset: usize, reason: &'static str) -> ShaderError {

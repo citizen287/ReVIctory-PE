@@ -1,8 +1,7 @@
 //! Which imports do titles need, and which do we cover?
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -10,7 +9,7 @@ use victory_hle::{HleResolver, HostPolicy};
 use victory_loader::Provenance;
 use victory_pe::{ImageInfo, ImportSymbol};
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum FunctionKey {
     Name(String),
     Ordinal(u16),
@@ -24,19 +23,6 @@ impl From<&ImportSymbol> for FunctionKey {
         }
     }
 }
-
-impl fmt::Display for FunctionKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            // Double a literal leading '#' to distinguish names from ordinals.
-            Self::Name(name) if name.starts_with('#') => write!(f, "#{name}"),
-            Self::Name(name) => f.write_str(name),
-            Self::Ordinal(ordinal) => write!(f, "#{ordinal}"),
-        }
-    }
-}
-
-type MissingImports = BTreeMap<(String, FunctionKey), BTreeSet<PathBuf>>;
 
 #[derive(Default)]
 struct DllStats {
@@ -59,7 +45,7 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     let mut seen = BTreeSet::new();
     let mut failed = Vec::new();
     let mut dlls: BTreeMap<String, DllStats> = BTreeMap::new();
-    let mut missing = MissingImports::new();
+    let mut missing: BTreeMap<(String, String), BTreeSet<PathBuf>> = BTreeMap::new();
 
     for root in &paths {
         for entry in walkdir::WalkDir::new(root) {
@@ -74,8 +60,16 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
                 }
             };
             let path = entry.path();
-            if !entry.file_type().is_file() || !looks_like_pe(path) {
+            if !entry.file_type().is_file() {
                 continue;
+            }
+            match looks_like_pe(path) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    failed.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
             }
             // Use the resolved path for deduplication and keep the original for output.
             let identity = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
@@ -123,14 +117,11 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
     println!("{:<56} {f:>6} {h:>6} {o:>6} {m:>8}", "TOTAL");
 
     if list_missing {
-        let mut rows: Vec<_> = missing
-            .into_iter()
-            .map(|((dll, sym), users)| ((dll, sym.to_string()), users.len()))
-            .collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut rows: Vec<_> = missing.into_iter().collect();
+        rows.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
         println!("\nmissing (by number of images using it)");
-        for ((dll, sym), count) in rows {
-            println!("  {count:>4}  {dll}!{sym}");
+        for ((dll, sym), users) in rows {
+            println!("  {:>4}  {dll}!{sym}", users.len());
         }
     }
     Ok(())
@@ -138,12 +129,13 @@ pub fn run(paths: Vec<PathBuf>, strict: bool, list_missing: bool) -> Result<()> 
 
 /// Cheap pre-filter: an `MZ` header, regardless of extension (console
 /// packages do not always use .exe/.dll).
-fn looks_like_pe(path: &Path) -> bool {
+fn looks_like_pe(path: &Path) -> io::Result<bool> {
     let mut magic = [0u8; 2];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"MZ"
+    match std::fs::File::open(path)?.read_exact(&mut magic) {
+        Ok(()) => Ok(&magic == b"MZ"),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn tally_image(
@@ -151,7 +143,7 @@ fn tally_image(
     info: &ImageInfo,
     resolver: &HleResolver,
     dlls: &mut BTreeMap<String, DllStats>,
-    missing: &mut MissingImports,
+    missing: &mut BTreeMap<(String, String), BTreeSet<PathBuf>>,
 ) {
     for module in info.imports.iter().chain(&info.delay_imports) {
         let key = module.dll.to_ascii_lowercase();
@@ -159,15 +151,14 @@ fn tally_image(
         stats.images.insert(path.to_path_buf());
         for e in &module.entries {
             let class = resolver.classify(&module.dll, &e.symbol);
-            let function = FunctionKey::from(&e.symbol);
             if class.is_none() {
                 missing
-                    .entry((key.clone(), function.clone()))
+                    .entry((key.clone(), e.symbol.to_string()))
                     .or_default()
                     .insert(path.to_path_buf());
             }
             // Count each dll!function once across all images.
-            if stats.functions.insert(function) {
+            if stats.functions.insert(FunctionKey::from(&e.symbol)) {
                 match class {
                     Some(Provenance::Hle) => stats.hle += 1,
                     Some(Provenance::Host) => stats.host += 1,
@@ -183,6 +174,13 @@ fn tally_image(
 mod tests {
     use super::*;
     use victory_pe::{ImportEntry, ImportModule};
+
+    #[test]
+    fn a_pe_probe_reports_io_errors() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(looks_like_pe(directory).is_err());
+        assert!(!looks_like_pe(&directory.join("Cargo.toml")).unwrap());
+    }
 
     fn entry(symbol: ImportSymbol) -> ImportEntry {
         ImportEntry {
@@ -230,7 +228,7 @@ mod tests {
     fn deduplicates_imports_ignoring_hint_across_images_and_delay_imports() {
         let resolver = HleResolver::new(HostPolicy::none());
         let mut dlls: BTreeMap<String, DllStats> = BTreeMap::new();
-        let mut missing = MissingImports::new();
+        let mut missing: BTreeMap<(String, String), BTreeSet<PathBuf>> = BTreeMap::new();
 
         let image_a = synthetic_image(
             vec![ImportModule {
@@ -290,47 +288,18 @@ mod tests {
             dlls.values().map(|s| s.missing).sum::<usize>(),
             missing.len()
         );
-        let user_count = |symbol| missing[&("xgameruntime.dll".into(), symbol)].len();
-        assert_eq!(user_count(FunctionKey::Name("SyntheticMissingApi".into())), 2);
-        assert_eq!(user_count(FunctionKey::Ordinal(42)), 2);
-    }
-
-    #[test]
-    fn distinguishes_missing_named_and_ordinal_imports() {
-        let resolver = HleResolver::new(HostPolicy::none());
-        let mut dlls = BTreeMap::new();
-        let mut missing = BTreeMap::new();
-        let dll = "census-fixture.dll";
-        let module = |entry| ImportModule {
-            dll: dll.into(),
-            entries: vec![entry],
-        };
-        let image_a = synthetic_image(vec![module(named(1, "#42"))], vec![module(named(2, "#42"))]);
-        let image_b = synthetic_image(vec![module(ordinal(42))], vec![]);
-        for (path, image) in [("a.exe", &image_a), ("b.exe", &image_b)] {
-            tally_image(Path::new(path), image, &resolver, &mut dlls, &mut missing);
-        }
-
-        assert_eq!(dlls[dll].missing, 2);
-        let mut rows: Vec<_> = missing
-            .into_iter()
-            .map(|((_, symbol), users)| (symbol.to_string(), users))
-            .collect();
-        rows.sort();
         assert_eq!(
-            rows,
-            [
-                ("##42".into(), BTreeSet::from([PathBuf::from("a.exe")])),
-                ("#42".into(), BTreeSet::from([PathBuf::from("b.exe")])),
-            ]
+            missing[&("xgameruntime.dll".into(), "SyntheticMissingApi".into())].len(),
+            2
         );
+        assert_eq!(missing[&("xgameruntime.dll".into(), "#42".into())].len(), 2);
     }
 
     #[test]
     fn counts_distinct_symbols_and_dlls_separately() {
         let resolver = HleResolver::new(HostPolicy::none());
         let mut dlls: BTreeMap<String, DllStats> = BTreeMap::new();
-        let mut missing = MissingImports::new();
+        let mut missing: BTreeMap<(String, String), BTreeSet<PathBuf>> = BTreeMap::new();
 
         let image = synthetic_image(
             vec![

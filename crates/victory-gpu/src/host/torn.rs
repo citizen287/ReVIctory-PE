@@ -27,14 +27,12 @@ use std::sync::atomic::AtomicU8;
 
 use super::*;
 
-/// `VICTORY_FETCH_CHECK`: on by default (`VICTORY_FETCH_CHECK=0` disables).
-/// Only active when `VICTORY_RELAY_COPY=1` fetches card buffers on the async
-/// copy queue concurrently with Direct-queue writes; hashes run on background
-/// `victory-land` threads so torn mid-submission fetches are caught and
-/// re-fetched rather than poisoning `shadow.data` and title RAM.
+/// `VICTORY_FETCH_CHECK=1`; off by default until a run has shown how often a
+/// piece is caught (the frame-rate line says so) and what the hashes cost
+/// (3-4 ms for 96 MB beside the merge, spread over the threads that land).
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1"))
 }
 
 /// A piece: its copy's number, and the piece.
@@ -49,6 +47,10 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 pub(super) struct Suspects(HashSet<Piece>);
 
 impl Suspects {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether a flight that may write `piece` fetches it, its compare
     /// having flagged it or not.
     pub(super) fn wanted(&self, piece: Piece, flagged: bool) -> bool {
@@ -66,8 +68,6 @@ impl Suspects {
         } else {
             self.0.insert(piece);
             STATS[1].fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
-            crate::flashrec::note(|| format!("torn copy {} piece {}", piece.0, piece.1));
         }
     }
 }

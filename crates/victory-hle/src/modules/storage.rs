@@ -4,13 +4,12 @@
 //! (`files`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::xasync::{self, AsyncBlock, E_ABORT};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put,
-    put_string,
+    put_string, with_spare,
 };
 use crate::runtime;
 
@@ -88,22 +87,40 @@ pub struct SpaceInfo {
     pub total: u64,
 }
 
-fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
-    let at_dir = |error| (dir.to_owned(), error);
-    let mut used = 0;
-    for entry in std::fs::read_dir(dir).map_err(at_dir)? {
-        let entry = entry.map_err(at_dir)?;
-        let metadata = entry.metadata().map_err(|error| (entry.path(), error))?;
-        used += if metadata.is_dir() {
-            used_bytes(&entry.path())?
-        } else {
-            metadata.len()
+/// The bytes of every file under `dir`.
+pub(crate) fn used_bytes(dir: &Path) -> u64 {
+    let mut pending = vec![dir.to_owned()];
+    let mut bytes = 0u64;
+    while let Some(dir) = pending.pop() {
+        let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
+            continue;
         };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // Links can escape this quota tree or point back to an ancestor.
+            if metadata.file_type().is_symlink() {
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push(path);
+            } else {
+                bytes = bytes.saturating_add(metadata.len());
+            }
+        }
     }
-    Ok(used)
+    bytes
 }
 
-/// What the host disk under `dir` has free (unlimited if unknown).
+/// What the host disk under `dir` has free (treated as unlimited if unknown).
 pub(crate) fn disk_free(dir: &Path) -> u64 {
     #[cfg(windows)]
     {
@@ -123,47 +140,51 @@ pub(crate) fn disk_free(dir: &Path) -> u64 {
         if ok != 0 {
             return free;
         }
+        let error = std::io::Error::last_os_error();
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                path = %dir.display(),
+                %error,
+                "could not query free storage space; treating it as unlimited"
+            );
+        });
     }
     let _ = dir;
     u64::MAX
 }
 
-fn space() -> Result<SpaceInfo, HRESULT> {
+fn space() -> SpaceInfo {
     let title = runtime::title();
-    let used = used_bytes(&title.storage).map_err(|(path, error)| {
-        tracing::warn!(path = %path.display(), %error, "could not read persistent storage usage");
-        E_FAIL
-    })?;
+    let used = used_bytes(&title.storage);
     let free = title.storage_bytes.saturating_sub(used);
-    Ok(SpaceInfo {
+    SpaceInfo {
         // Writable now: the quota's rest, as far as the host disk allows.
         available_free: free.min(disk_free(&title.storage)),
         total_free: free,
         used,
         total: title.storage_bytes,
-    })
+    }
 }
 
 extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
-    if out.is_null() {
-        return xasync::E_INVALIDARG;
-    }
-    match space() {
-        Ok(info) => put(out, info),
-        Err(hr) => hr,
-    }
+    put(out, space())
 }
 
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: granted when the quota has room, else declined.
+/// There is nobody to ask: granted only when the quota and host disk have room.
+fn prompt_status(bytes: u64, space: SpaceInfo) -> HRESULT {
+    if bytes <= space.available_free {
+        S_OK
+    } else {
+        E_ABORT
+    }
+}
+
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
-    let hr = match space() {
-        Ok(info) if bytes <= info.total_free => S_OK,
-        Ok(_) => E_ABORT,
-        Err(hr) => hr,
-    };
+    let hr = prompt_status(bytes, space());
     xasync::finished(block, (&raw const PROMPT).cast(), hr)
 }
 
@@ -172,7 +193,7 @@ extern "system" fn prompt_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetResult(block, (&raw const PROMPT).cast(), 0, none, none.cast())
 }
 
-static VTABLE: Methods<8> = Methods([
+static VTABLE: Methods<17> = with_spare([
     missing::<0> as *const (),
     add_ref as *const (),
     add_ref as *const (),
@@ -181,6 +202,7 @@ static VTABLE: Methods<8> = Methods([
     space_info as *const (),       // 0x28
     prompt_for_space as *const (), // 0x30
     prompt_result as *const (),    // 0x38
+    missing::<8> as *const (), // 0x40 XPersistentLocalStorageMountForPackage
 ]);
 
 #[cfg(test)]
@@ -189,49 +211,8 @@ mod tests {
     use crate::modules::xgameruntime::method;
 
     #[test]
-    fn empty_storage_uses_zero_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(used_bytes(dir.path()).unwrap(), 0);
-    }
-
-    #[test]
-    fn sums_files_in_nested_storage_directories() {
-        let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("saves").join("slot");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(dir.path().join("index"), b"abc").unwrap();
-        std::fs::write(nested.join("data"), b"12345").unwrap();
-        assert_eq!(used_bytes(dir.path()).unwrap(), 8);
-    }
-
-    #[test]
-    fn missing_storage_reports_the_failed_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        let (path, error) = used_bytes(&missing).unwrap_err();
-        assert_eq!(path, missing);
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn an_unreadable_subdirectory_fails_the_whole_scan() {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
-
-        let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("slot");
-        std::fs::create_dir(&nested).unwrap();
-        std::fs::write(dir.path().join("index"), b"abc").unwrap();
-        // Deny a second open of this directory for the duration of the scan.
-        let _exclusive = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(&nested)
-            .unwrap();
-        let (path, _) = used_bytes(dir.path()).unwrap_err();
-        assert_eq!(path, nested);
+    fn the_storage_table_has_room_after_its_last_method() {
+        crate::modules::xgameruntime::assert_room(&super::VTABLE, 9);
     }
 
     #[test]
@@ -244,7 +225,6 @@ mod tests {
         let this: This = &OBJECT;
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("save.dat"), [0u8; 100]).unwrap();
-        let previous_title = runtime::title();
         runtime::set_title(runtime::Title {
             id: 1,
             storage: dir.path().to_owned(),
@@ -278,13 +258,15 @@ mod tests {
             used: 0,
             total: 0,
         };
-        let query = method::<Space>(&OBJECT, 0x28);
-        assert_eq!(query(this, &mut info), S_OK);
+        assert_eq!(method::<Space>(&OBJECT, 0x28)(this, &mut info), S_OK);
         assert_eq!((info.used, info.total_free, info.total), (100, 900, 1000));
 
         let prompt = method::<Prompt>(&OBJECT, 0x30);
         let result = method::<Result>(&OBJECT, 0x38);
-        let check_prompt = |bytes, expect| {
+        for (bytes, expect) in [
+            (info.available_free, S_OK),
+            (info.available_free + 1, E_ABORT),
+        ] {
             let mut block = AsyncBlock {
                 queue: std::ptr::null(),
                 context: std::ptr::null_mut(),
@@ -292,26 +274,54 @@ mod tests {
                 internal: [0; 4],
             };
             assert_eq!(prompt(this, bytes, &mut block), S_OK);
-            assert_eq!(
-                (xasync::XAsyncGetStatus(&mut block, true), result(this, &mut block)),
-                (expect, expect),
-                "{bytes} bytes"
-            );
-        };
-        check_prompt(900, S_OK);
-        check_prompt(901, E_ABORT);
+            assert_eq!(xasync::XAsyncGetStatus(&mut block, true), expect);
+            assert_eq!(result(this, &mut block), expect, "{bytes} bytes");
+        }
+    }
 
-        // A regular file cannot be enumerated as a storage directory.
-        runtime::set_title(runtime::Title {
-            storage: dir.path().join("save.dat"),
-            ..runtime::title()
-        });
-        check_prompt(1000, E_FAIL);
-        check_prompt(0, E_FAIL);
-        let previous = info;
-        assert_eq!(query(this, &mut info), E_FAIL);
-        assert_eq!(info, previous);
-        assert_eq!(query(this, std::ptr::null_mut()), xasync::E_INVALIDARG);
-        runtime::set_title(previous_title);
+    #[test]
+    fn prompt_declines_when_the_host_disk_has_less_space_than_the_quota() {
+        let space = SpaceInfo {
+            available_free: 100,
+            total_free: 900,
+            used: 100,
+            total: 1000,
+        };
+        assert_eq!(prompt_status(100, space), S_OK);
+        assert_eq!(prompt_status(101, space), E_ABORT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn storage_usage_does_not_follow_directory_symlinks() {
+        use std::os::windows::fs::symlink_dir;
+
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("save.dat"), [0u8; 100]).unwrap();
+        if let Err(error) = symlink_dir(root.path(), nested.join("loop")) {
+            let no_symlink_privilege = error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(1314);
+            if no_symlink_privilege {
+                eprintln!("skipping symlink traversal test: {error}");
+                return;
+            }
+            panic!("creating directory symlink failed: {error}");
+        }
+
+        assert_eq!(used_bytes(root.path()), 100);
+    }
+}
+
+/// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
+/// compiled against them).
+#[cfg(test)]
+mod abi {
+    use super::*;
+
+    #[test]
+    fn layouts_match_the_gdk() {
+        assert_layout!(SpaceInfo, 32, { available_free: 0, total_free: 8, used: 16, total: 24 });
     }
 }

@@ -17,7 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -31,10 +31,20 @@ const ORIGIN: u32 = 0;
 const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
+static TITLE_RATE_PATCH_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Leave the coupled millisecond override off when the loader could not
+/// patch all of the title's rate and simulation settings.
+pub fn decline_coupled_interval() {
+    TITLE_RATE_PATCH_FAILED.store(true, Ordering::Relaxed);
+}
+
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
-/// title's (zero: no wait). Read once; the overlay's menu changes it after
-/// ([`ours`], [`interval_changed`]).
-pub(crate) fn asked() -> Option<Duration> {
+/// title's (zero: no wait). Read once.
+fn asked() -> Option<Duration> {
+    if TITLE_RATE_PATCH_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
@@ -68,6 +78,25 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `VICTORY_FRAME_INTERVAL_US=<n>`: frames begin every `n` microseconds
+/// whatever interval the title sets (16667: 60 a second, 8333: 120, 1000:
+/// as fast as frames are made). The title sets 33,333 us (30 a second)
+/// against the 60 Hz mode it is offered; it times its own frames with the
+/// performance counter, so a shorter interval is a higher frame rate, not a
+/// faster game. Values outside 1,000..=1,000,000 are ignored.
+fn interval_override() -> Option<Duration> {
+    static OVERRIDE: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let us = std::env::var("VICTORY_FRAME_INTERVAL_US").ok()?.trim().parse::<u64>().ok()?;
+        let interval = (1_000..=1_000_000).contains(&us).then(|| Duration::from_micros(us));
+        match interval {
+            Some(interval) => tracing::info!(?interval, "VICTORY_FRAME_INTERVAL_US: frame interval overridden"),
+            None => tracing::warn!(us, "VICTORY_FRAME_INTERVAL_US outside 1000..=1000000: ignored"),
+        }
+        interval
+    })
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -75,35 +104,19 @@ pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
     length: u32,
-    _period: u32,
-    _flags: u32,
+    period: u32,
+    flags: u32,
 ) -> HRESULT {
     let asked_by_title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    TITLE_INTERVAL_US.store(asked_by_title.as_micros() as u64, Ordering::Relaxed);
-    let interval = ours().unwrap_or(asked_by_title);
-    tracing::info!(?interval, title = ?asked_by_title, "frame interval");
-    restart(interval);
-    S_OK
-}
-
-/// The interval the title set last (us; 0: none yet).
-static TITLE_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
-
-/// Our interval in place of the title's, as the menu has it now
-/// (`crate::live::FRAME_INTERVAL_*`, from `VICTORY_FRAME_INTERVAL_MS`).
-fn ours() -> Option<Duration> {
-    if !crate::live::FRAME_INTERVAL_SET.get() {
-        return None;
-    }
-    let ms = f64::from(crate::live::FRAME_INTERVAL_MS.get());
-    (ms.is_finite() && (0.0..=1000.0).contains(&ms)).then(|| Duration::from_nanos((ms * 1e6).round() as u64))
-}
-
-/// A new interval from now, after the last tick handed out.
-fn restart(interval: Duration) {
+    // VICTORY_FRAME_INTERVAL_MS first, then VICTORY_FRAME_INTERVAL_US.
+    // The loader patches the title's own rate to the same interval, so its
+    // limiter does not keep a 33.3 ms tick under a 1 ms clock.
+    let interval = asked().or_else(interval_override).unwrap_or(asked_by_title);
+    tracing::info!(?interval, title = ?asked_by_title, period, flags, "frame interval");
+    // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
@@ -114,34 +127,7 @@ fn restart(interval: Duration) {
         interval,
         first,
     });
-}
-
-/// The menu changed our interval: the clock ticks at it (or at the title's
-/// again) from now.
-pub(crate) fn interval_changed() {
-    let title = match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
-        0 => SIXTIETH,
-        us => Duration::from_micros(us),
-    };
-    let interval = ours().unwrap_or(title);
-    tracing::info!(?interval, ?title, "frame interval (the overlay's menu)");
-    restart(interval);
-    // (The title's own rate is 30.)
-    let ms = ours().map_or(1000.0 / 30.0, |d| d.as_secs_f64() * 1000.0);
-    crate::overlay::frame_interval(ms);
-    if crate::live::FRAME_INTERVAL_SET.get() {
-        crate::overlay::save("frame_interval_ms", &format!("{:.3}", crate::live::FRAME_INTERVAL_MS.get()));
-    }
-}
-
-/// The interval the clock ticks at now, and the title's (`None`: not set yet).
-pub(crate) fn intervals() -> (Option<Duration>, Option<Duration>) {
-    let now = clock().as_ref().map(|c| c.interval);
-    let title = match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
-        0 => None,
-        us => Some(Duration::from_micros(us)),
-    };
-    (now, title)
+    S_OK
 }
 
 /// Device method: events are scheduled at every tick.
@@ -181,7 +167,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: ours().unwrap_or(SIXTIETH),
+        interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
         first: 0,
     });
     if c.interval.is_zero() {
@@ -213,10 +199,6 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
-    // A change of the title's settings the overlay's menu asked for may be
-    // taken here, on the title's thread (one load while none waits).
-    #[cfg(windows)]
-    crate::overlay::feed::title_thread_point();
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -250,6 +232,7 @@ pub(crate) extern "system" fn wait(
         add(C::PaceWaits, 1);
         add(C::PaceUs, wait.min(limit).as_micros() as u64);
     }
+    pace::waited(kind, timeout_ms, flags, hr, wait.min(limit));
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
@@ -276,7 +259,8 @@ pub(crate) extern "system" fn wait(
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame
 /// beginnings, logged every 5 s by bands, with the pairs of a short frame
-/// next to a long one (a 16/33 alternation shows as many of them).
+/// next to a long one (a 16/33 alternation shows as many of them), and
+/// the frame waits by kind, time-out and how they ended.
 mod pace {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -300,6 +284,51 @@ mod pace {
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var("VICTORY_TIMER_LOG").is_ok_and(|v| v.trim() == "1"))
+    }
+
+    /// Waits of the last 5 s by kind, time-out, flags and how they ended:
+    /// (kind, timeout_ms, flags, ended) with their count and sleep.
+    struct Waits {
+        since: Instant,
+        by: Vec<((u32, u32, u32, &'static str), u32, Duration)>,
+    }
+
+    static WAITS: Mutex<Option<Waits>> = Mutex::new(None);
+
+    /// A frame wait ended (`slept`: how long it slept).
+    pub(super) fn waited(kind: u32, timeout_ms: u32, flags: u32, hr: super::HRESULT, slept: Duration) {
+        if !on() {
+            return;
+        }
+        let ended = match (hr == super::TIMEOUT, slept.is_zero()) {
+            (true, _) => "timed out",
+            (false, true) => "at once",
+            (false, false) => "slept to the tick",
+        };
+        let key = (kind, timeout_ms, flags, ended);
+        let now = Instant::now();
+        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let w = waits.get_or_insert_with(|| Waits { since: now, by: Vec::new() });
+        match w.by.iter_mut().find(|(k, ..)| *k == key) {
+            Some((_, n, sum)) => {
+                *n += 1;
+                *sum += slept;
+            }
+            None => w.by.push((key, 1, slept)),
+        }
+        if now - w.since >= Duration::from_secs(5) {
+            let list = w
+                .by
+                .iter()
+                .map(|((kind, timeout_ms, flags, ended), n, sum)| {
+                    format!("kind {kind} time-out {timeout_ms} ms flags {flags:#x} {ended}: {n}, {:.1} ms slept", sum.as_secs_f64() * 1e3)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            tracing::info!("frame waits in the last 5 s: {list}");
+            w.since = now;
+            w.by.clear();
+        }
     }
 
     pub(super) fn begun() {
@@ -332,7 +361,6 @@ mod pace {
         }
         if now - s.since >= Duration::from_secs(5) && s.n > 0 {
             tracing::info!(
-                target: victory_core::logging::STATS_TARGET,
                 frames = s.n,
                 mean_ms = format_args!("{:.2}", s.sum_ms / f64::from(s.n)),
                 max_ms = format_args!("{:.1}", s.max_ms),

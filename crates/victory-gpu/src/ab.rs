@@ -44,19 +44,6 @@ pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
 }
 
-/// The switches that are on now, a bit each (0 without `VICTORY_AB`).
-pub(crate) fn bits() -> u32 {
-    BITS.load(Relaxed)
-}
-
-/// What `bits` says of each switch that changes: `VICTORY_X 1 VICTORY_Y 0`
-/// (empty without `VICTORY_AB`).
-pub(crate) fn label(bits: u32) -> String {
-    asked().map_or_else(String::new, |asked| {
-        asked.switches.iter().enumerate().map(|(n, s)| format!("{s} {}", bits >> n & 1)).collect::<Vec<_>>().join(" ")
-    })
-}
-
 /// What the run has seen of the phase under way.
 struct Phase {
     started: std::time::Instant,
@@ -112,11 +99,12 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; the next begins after frame {}",
         p.number,
         on.join(" "),
         p.frames.len(),
-        p.draws as f64 / p.frames.len().max(1) as f64
+        p.draws as f64 / p.frames.len().max(1) as f64,
+        crate::queue::presented()
     );
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);

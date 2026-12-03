@@ -43,10 +43,6 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
-# Immediate-mode UI for the in-game overlay and menu (MIT OR Apache-2.0, pure Rust;
-# 0.33 is the newest that builds with the workspace's rust-version 1.88). Only egui:
-# its meshes are drawn by the layer's own D3D12 painter (victory-gpu host/overlay).
-egui = { version = "=0.33.3", default-features = false, features = ["default_fonts"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -75,13 +71,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-lto = "thin"
-codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
-lto = false
-codegen-units = 16

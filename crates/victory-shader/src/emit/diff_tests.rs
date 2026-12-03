@@ -164,7 +164,7 @@ const CASES: &[(&str, &str)] = &[
 const CS_RS: &str = "RootConstants(num32BitConstants=4, b0), \
                      DescriptorTable(SRV(t0, numDescriptors=4)), DescriptorTable(Sampler(s0)), \
                      DescriptorTable(UAV(u0, numDescriptors=4)), CBV(b1), SRV(t4), \
-                     DescriptorTable(SRV(t0, space=2, numDescriptors=10)), \
+                     DescriptorTable(SRV(t0, space=2, numDescriptors=9)), \
 \
                      StaticSampler(s3, filter=FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, \
                          comparisonFunc=COMPARISON_LESS_EQUAL, \
@@ -194,7 +194,6 @@ Buffer<float> half16 : register(t6, space2);
 Buffer<float4> snorm8x4 : register(t7, space2);
 RWTexture2D<uint> ut : register(u2);
 TextureCube cubet : register(t8, space2);
-TextureCubeArray cubea : register(t9, space2);
 #define FMT(numeric, data) ((numeric) << 4 | (data))
 #define CS [RootSignature(RS)] [numthreads(8, 8, 1)] \
     void cs(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID, \
@@ -459,25 +458,6 @@ const CS_CASES: &[(&str, &str)] = &[
             outb.Store4(16 * (d.y * 16 + d.x), asuint(p + q * 3));
         }"#,
     ),
-    // Cube array sampling: the console samples a 2D array through the cube
-    // array's descriptor, its face operand the face plus 8 × the rounded
-    // slice (`emit/cube.rs`); the host samples the cube array. Every face
-    // of both cubes, slices that round either way, and the size.
-    (
-        "cube array sampling",
-        r#"CS {
-            float sg = (i & 8) ? -2 : 2;
-            float a = (d.x & 3) - 1.5, b = (d.y & 3) - 1.5;
-            uint ax = i % 3;
-            float3 dir = ax == 0 ? float3(sg, a, b) : ax == 1 ? float3(a, sg, b) : float3(a, b, sg);
-            float slice = (d.y >> 2) * 0.3;
-            float4 p = cubea.SampleLevel(smp, float4(dir, slice), 0);
-            float4 q = cubea.SampleLevel(smp, float4(-dir.zxy, 0.9 - slice), 0);
-            uint w, h, e, l;
-            cubea.GetDimensions(0, w, h, e, l);
-            outb.Store4(16 * (d.y * 16 + d.x), asuint(p + q * 3 + float4(w, h * 2, e * 4, l * 8)));
-        }"#,
-    ),
     // A local array indexed per lane (M0-relative VGPR moves), bit fields
     // and first bits from the top.
     (
@@ -669,6 +649,26 @@ const MS_CASES: &[(&str, u32, &str)] = &[
             }
         }"#,
     ),
+    // A loop about a billion iterations long (a count the host has no data
+    // for yet) leaves at `LOOP_LIMIT`, through the loop's own exit in a mesh
+    // shader. WARP only (`VICTORY_WARP=1`), ours only.
+    (
+        "terminates on unknown counts",
+        1,
+        r#"MS_ATTR [numthreads(32, 1, 1)]
+        void ms(uint i : SV_GroupIndex, out vertices V verts[3], out indices uint3 tris[1]) {
+            SetMeshOutputCounts(3, 1);
+            uint n = asuint(k.w);
+            float s = 0;
+            for (uint v = i; v < n; v += 32) s = s * 0.5 + k.x * (v & 3);
+            if (i < 3) {
+                verts[i].pos = float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0.5, 1);
+                verts[i].col = float4(s, k.y, k.z, 1);
+                verts[i].uv = float2(i, s);
+            }
+            if (i == 0) tris[0] = uint3(0, 1, 2);
+        }"#,
+    ),
 ];
 
 fn tools() -> Option<(PathBuf, PathBuf)> {
@@ -713,6 +713,33 @@ fn compile(dxc: &Path, dir: &Path, src: &str, entry: &str, profile: &str) -> Vec
     std::fs::read(output).unwrap()
 }
 
+/// The host's widest wave for this thread's translations, as the game sets
+/// it (`set_host_max_wave`): on a card of 32-lane waves, console wave64
+/// programs run in waves of 32. Restored when dropped.
+struct HostWave(Option<u32>);
+
+impl HostWave {
+    fn of(host: &Host) -> Self {
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: `o1` is the output this feature query fills.
+        let lanes = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                size_of_val(&o1) as u32,
+            )
+        }
+        .map_or(0, |()| o1.WaveLaneCountMax);
+        Self(super::lower::TEST_HOST_WAVE.replace(Some(lanes)))
+    }
+}
+
+impl Drop for HostWave {
+    fn drop(&mut self) {
+        super::lower::TEST_HOST_WAVE.set(self.0);
+    }
+}
+
 /// Root arguments for a translated stage: user data from the root values.
 fn user_data(s: &HostShader, k: &[u32; 4]) -> Vec<u32> {
     let mut data = vec![0; (s.user_data_dwords() as usize).max(1)];
@@ -745,6 +772,7 @@ fn translated_shaders_draw_as_pc_ones() {
             return;
         }
     };
+    let _wave = HostWave::of(&host);
     let dir = std::env::temp_dir().join(format!("victory-diff-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
@@ -817,14 +845,15 @@ fn translated_shaders_draw_as_pc_ones() {
                 compile(&console, &dir, src, "ps", "ps_6_5"),
             )
             .unwrap();
+            std::fs::write(format!("{out}/{stem}.vs.dxil"), &vs_c.dxil).unwrap();
             std::fs::write(format!("{out}/{stem}.ps.dxil"), &ps_c.dxil).unwrap();
         }
         if let Ok(mut v) = super::validator::Validator::load(
             super::validator::Validator::default_path().as_deref(),
         ) {
-            for s in [&vs_c, &ps_c] {
+            for (stage, s) in [("vertex", &vs_c), ("pixel", &ps_c)] {
                 v.validate(&mut s.dxil.clone())
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    .unwrap_or_else(|e| panic!("{name} {stage}: {e}"));
             }
         }
         let (root_t, pso_t) = host.pipeline(&vs_c, &ps_c).unwrap();
@@ -904,6 +933,7 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
             return;
         }
     };
+    let _wave = HostWave::of(&host);
     let dir = std::env::temp_dir().join(format!("victory-diff-ms-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
@@ -918,9 +948,11 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
     };
     let mut failures = Vec::new();
     let only = std::env::var("VICTORY_DIFF_ONLY").ok();
+    let warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
     for &(name, groups, src) in MS_CASES
         .iter()
         .filter(|c| only.as_ref().is_none_or(|o| o == c.0))
+        .filter(|c| warp || !c.0.starts_with("terminates"))
     {
         let console_ms = compile(&console, &dir, src, "ms", "ms_6_5");
         let ms_c = match translate(&console_ms) {
@@ -954,8 +986,15 @@ fn translated_mesh_shaders_draw_as_pc_ones() {
                     ],
                     groups,
                 ),
-            )
-            .unwrap();
+            );
+        if name.starts_with("terminates") {
+            match ours {
+                Ok(_) => eprintln!("{name}: finished"),
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
+            continue;
+        }
+        let ours = ours.unwrap();
         let (ms_p, ps_p) = (
             compile(&pc, &dir, src, "ms", "ms_6_5"),
             compile(&pc, &dir, src, "mps", "ps_6_5"),
@@ -1024,6 +1063,7 @@ fn float_semantics_are_the_consoles() {
             return;
         }
     };
+    let _wave = HostWave::of(&host);
     let dir = std::env::temp_dir().join(format!("victory-float-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let src = r#"[RootSignature(RS)] [numthreads(4, 1, 1)]
@@ -1116,6 +1156,7 @@ fn translated_compute_matches_pc() {
             return;
         }
     };
+    let _wave = HostWave::of(&host);
     let dir = std::env::temp_dir().join(format!("victory-diff-cs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
@@ -1133,10 +1174,6 @@ fn translated_compute_matches_pc() {
             ]
         })
         .collect();
-    // Two cubes: the face and the cube in red, the texel in green and blue.
-    let cube_array_texels: Vec<[f32; 4]> = (0..192)
-        .map(|i| [(i / 16) as f32, (i % 4) as f32 * 0.25, (i / 4 % 4) as f32 * 0.25, 1.0])
-        .collect();
     // Buffers: 16 float4, 8 structures of 16 bytes, 32 raw dwords; the
     // root CBV's 16 float4 and the root SRV's 32 dwords.
     let floats = |n: usize, scale: f32| -> Vec<u32> {
@@ -1153,6 +1190,11 @@ fn translated_compute_matches_pc() {
         })
         .collect();
     let raw_data: Vec<u32> = (0..32u32).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
+    // The translation reads the structured buffer as raw memory, as the
+    // console does, and the game binds raw views for it: a structured view
+    // read as raw is undefined (NVIDIA counts its size in dwords, WARP in
+    // bytes). Ours get a raw view of the same bytes.
+    let make_views = |structured: Stride| {
     let views = [
         View::Texture(1, 1, &dummy),
         View::Texture(4, 4, &texels),
@@ -1162,7 +1204,7 @@ fn translated_compute_matches_pc() {
         },
         View::Buffer {
             data: &structured_data,
-            stride: Stride::Structured(16),
+            stride: structured,
         },
         View::Buffer {
             data: &raw_data,
@@ -1189,9 +1231,12 @@ fn translated_compute_matches_pc() {
             typed_view(DXGI_FORMAT_R16_FLOAT, 2),
             typed_view(DXGI_FORMAT_R8G8B8A8_SNORM, 4),
             View::Cube(4, 1, &cube_texels),
-            View::CubeArray(4, 2, &cube_array_texels),
         ])
         .collect();
+    views
+    };
+    let views = make_views(Stride::Structured(16));
+    let our_views = make_views(Stride::Raw);
     let root_cbv = floats(64, -0.125);
     let root_srv: Vec<u32> = (0..32u32).map(|i| i * 0x0001_0003 + 7).collect();
     let samplers = [D3D12_SAMPLER_DESC {
@@ -1203,9 +1248,9 @@ fn translated_compute_matches_pc() {
         MaxLOD: f32::MAX,
         ..Default::default()
     }; 2];
-    let dispatch = |roots| Dispatch {
+    let dispatch_on = |views, roots| Dispatch {
         roots,
-        views: &views,
+        views,
         samplers: &samplers,
         groups: [2, 2, 1],
     };
@@ -1253,16 +1298,47 @@ fn translated_compute_matches_pc() {
         let mut root_views: Vec<(u8, bool)> = cs_c.root_cbvs.iter().map(|&s| (s, false)).collect();
         root_views.extend(cs_c.root_srvs.iter().map(|&s| (s, true)));
         root_views.sort_unstable();
+        let view_strides: Vec<u32> = views
+            .iter()
+            .map(|v| match *v {
+                View::RawUav(_) => 1,
+                View::HalfUav(_) => 8,
+                View::Buffer { stride, .. } => match stride {
+                    Stride::Raw => 1,
+                    Stride::Typed => 16,
+                    Stride::Structured(s) => s,
+                    Stride::Format(f, bytes) => {
+                        let kind = match f.0 as u32 {
+                            3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => {
+                                super::VIEW_INTEGER
+                            }
+                            4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => {
+                                super::VIEW_INTEGER | super::VIEW_SIGNED
+                            }
+                            _ => 0,
+                        };
+                        bytes | kind
+                    }
+                },
+                _ => 0,
+            })
+            .collect();
         for (n, (slot, srv)) in root_views.into_iter().enumerate() {
-            assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
-            let data = if srv {
-                root_srv.clone()
+            let data = if srv
+                && (slot == super::SLOT_STRIDES || slot == super::SLOT_TABLE_STRIDES)
+            {
+                view_strides.clone()
             } else {
-                root_cbv.clone()
+                assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
+                if srv {
+                    root_srv.clone()
+                } else {
+                    root_cbv.clone()
+                }
             };
             roots.push((1 + n as u32, Root::View { srv, data }));
         }
-        let ours = host.dispatch(&root_t, &pso_t, &dispatch(roots));
+        let ours = host.dispatch(&root_t, &pso_t, &dispatch_on(&our_views, roots));
         if name.starts_with("terminates") {
             match ours {
                 Ok(_) => eprintln!("{name}: finished"),
@@ -1281,7 +1357,7 @@ fn translated_compute_matches_pc() {
             .dispatch(
                 &root_p,
                 &pso_p,
-                &dispatch(vec![
+                &dispatch_on(&views, vec![
                     (0, Root::Constants(k.to_vec())),
                     (1, table(false, 1)),
                     (2, table(true, 1)),

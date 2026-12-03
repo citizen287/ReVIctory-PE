@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{DLL_PROCESS_DETACH, LoadedImage};
@@ -78,19 +78,17 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
-static BEFORE_THREAD_SHUTDOWN: OnceLock<fn()> = OnceLock::new();
-
-/// Runs the title runner's final save while worker threads can still release locks.
-pub fn set_before_thread_shutdown(save: fn()) {
-    let _ = BEFORE_THREAD_SHUTDOWN.set(save);
-}
-
 /// Process exit (the CRT's `exit`, which titles call), in `ExitProcess`'s
 /// order: the title's exit functions have run; every other thread ends
 /// (title threads and ours); every attached image gets
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
 /// exe's TLS callbacks; then the CRT ends the process.
 extern "C" fn detach_all() {
+    // The first call (the CRT's exit or the HLE's ExitProcess) does the
+    // work; a later one must not end threads or detach images twice.
+    if EXITING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let attached: Vec<_> = images()
         .iter_mut()
         .filter(|m| m.attached)
@@ -105,7 +103,6 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
-    EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
     // the other threads end: a thread that ends can hold the heap lock or
@@ -134,11 +131,6 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
-    // A stalled save is covered by the same deadline as detach. A worker
-    // already saving must be able to finish before we end the other threads.
-    if let Some(save) = BEFORE_THREAD_SHUTDOWN.get() {
-        save();
-    }
     end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
@@ -151,6 +143,16 @@ extern "C" fn detach_all() {
             )
         };
     }
+}
+
+/// Sends the process-detach notices detach_all sends, from an exit path that
+/// does not run the CRT's atexit functions (the HLE's ExitProcess): title
+/// images are mapped from prepared copies with no entry point and no TLS
+/// callbacks, so the OS loader tells them nothing, and this is the only path
+/// that can. The first call (from here or the CRT) does the work; later ones
+/// return.
+pub fn exit_notices() {
+    detach_all();
 }
 
 /// Ends this process when the title images do not detach in time. It does

@@ -1,16 +1,9 @@
-//! Lower the wave-wide allocation of two transmission/water tile lists on
-//! 32-lane NVIDIA hosts (`VICTORY_NVIDIA`).
-//!
-//! `water_shading:CS_TransmissionVolumetrics_GenerateTiles` appends active
-//! water tiles to one of two lists using wave64 ballot-append (`s_ff1`,
-//! `s_bcnt1`, `v_readfirstlane`, `v_mbcnt`). Without this rewrite on wave32,
-//! half of the water tiles fail to append and draw as dark rectangular blocks
-//! on water.
+//! Lower the wave-wide allocation of two transmission tile lists on wave32.
 
 use std::ops::Range;
 
-use crate::ShaderError;
 use crate::native::{HwStage, NativeProgram};
+use crate::ShaderError;
 
 pub(super) const CONTAINER_ID: [u8; 16] = [
     0xf5, 0xd1, 0x0c, 0xde, 0x74, 0x33, 0x37, 0x82, 0xf3, 0x0f, 0x9b, 0xb5, 0x56, 0xc0, 0x73, 0xd4,
@@ -30,8 +23,11 @@ pub(super) fn rewrite(native: &mut NativeProgram) -> Result<(), ShaderError> {
         return Err(ShaderError::Malformed("unexpected transmission tile program body"));
     }
 
-    // Keep the incoming EXEC masks and original counters, but reserve one slot
-    // per lane on wave32 hosts so both disjoint classes append every tile.
+    // The incoming EXEC masks already select the two disjoint classes. Keep
+    // those masks and the original counters, but reserve one slot per lane.
+    // The original v_mov_b32 source is inline constant 0; its low bit makes
+    // it inline constant 1. Keep every address, atomic, and wait from the
+    // input program. Its branch targets and index reversal stay in place.
     let mut unit_move: [u8; 4] = code[0x6c4..0x6c8].try_into().unwrap();
     unit_move[0] |= 1;
     let nop: [u8; 4] = code[0x6d8..0x6dc].try_into().unwrap();
